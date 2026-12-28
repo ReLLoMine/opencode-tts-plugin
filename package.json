@@ -1,7 +1,7 @@
 {
   "name": "opencode-tts-plugin",
   "version": "0.1.0",
-  "description": "OpenCode TTS plugin: local piper / espeak-ng / ffmpeg speech synthesis to ogg/opus (voice, character, intonation)",
+  "description": "OpenCode Russian TTS plugin: Silero TTS v4_ru + ruaccent stress/ё, espeak-ng fallback, ogg/opus",
   "type": "module",
   "exports": {
     ".": "./src/index.ts"
@@ -27,7 +27,8 @@
     "opencode-plugin",
     "tts",
     "text-to-speech",
-    "piper",
+    "silero",
+    "ruaccent",
     "espeak-ng",
     "ffmpeg",
     "opus",
