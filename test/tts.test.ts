@@ -10,6 +10,8 @@ import {
   buildEspeakArgs,
   buildFfmpegFilters,
   buildPiperArgs,
+  buildRhvoiceArgs,
+  buildSileroArgs,
   defaultTtsRoot,
   loadInstalledPaths,
   resolvePiperModel,
@@ -231,6 +233,187 @@ test("installed paths json is loaded and used as defaults; installer --help work
     assert.equal(help.status, 0);
     assert.match(help.stdout, /Install local TTS stack/);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("tts core: stress mode, rhvoice/silero settings and args", () => {
+  const dir = mkdtempSync(join(tmpdir(), "tts-core2-"));
+  try {
+    const auto = resolveTtsSettings({ text: "Привет" }, {}, dir, {});
+    assert.equal(auto.stressMode, "auto");
+    assert.equal(resolveTtsSettings({ text: "x", stress: "on" }, {}, dir, {}).stressMode, "on");
+    assert.equal(resolveTtsSettings({ text: "x", ruaccent: "off" }, {}, dir, {}).stressMode, "off");
+    assert.equal(resolveTtsSettings({ text: "x", stress: false }, {}, dir, {}).stressMode, "off");
+    assert.equal(resolveTtsSettings({ text: "x", stress: true }, {}, dir, {}).stressMode, "on");
+    assert.throws(() => resolveTtsSettings({ text: "x", stress: "maybe" }, {}, dir, {}), /stress\/ruaccent must be/);
+
+    const rh = resolveTtsSettings({ text: "x", engine: "rhvoice", voice: "anna", rate: 1.2, volume: 0.8 }, {}, dir, {});
+    assert.equal(rh.candidates[0].kind, "rhvoice");
+    assert.equal(rh.rhvoiceVoice, "anna");
+    const rArgs = buildRhvoiceArgs(rh, "/t.txt", "/w.wav");
+    assert.deepEqual(rArgs, ["-p", "anna", "-i", "/t.txt", "-o", "/w.wav", "-r", "120", "-v", "80"]);
+
+    const si = resolveTtsSettings({ text: "x", engine: "silero", voice: "baya", rate: 1.5 }, {}, dir, {});
+    assert.equal(si.candidates[0].kind, "silero");
+    assert.equal(si.sileroVoice, "baya");
+    const sArgs = buildSileroArgs(si, "/t.txt", "/w.wav");
+    assert.equal(sArgs[sArgs.indexOf("-p") + 1], "baya");
+    assert.equal(sArgs[sArgs.indexOf("--sample-rate") + 1], "48000");
+    assert.ok(sArgs.includes("--cache-dir"));
+    assert.match(buildFfmpegFilters(si, true, "silero"), /atempo=1\.500000/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function wavScriptBody(): string {
+  return `function writeWav(out) {
+  const rate = 8000, n = 1600, data = Buffer.alloc(n * 2);
+  const hd = Buffer.alloc(44);
+  hd.write("RIFF", 0); hd.writeUInt32LE(36 + data.length, 4); hd.write("WAVE", 8);
+  hd.write("fmt ", 12); hd.writeUInt32LE(16, 16); hd.writeUInt16LE(1, 20); hd.writeUInt16LE(1, 22);
+  hd.writeUInt32LE(rate, 24); hd.writeUInt32LE(rate * 2, 28); hd.writeUInt16LE(2, 32); hd.writeUInt16LE(16, 34);
+  hd.write("data", 36); hd.writeUInt32LE(data.length, 40);
+  fs.writeFileSync(out, Buffer.concat([hd, data]));
+}`;
+}
+
+test("synthesizeSpeech: stress/ruaccent pipeline for piper (raw phonemes) and silero (accented text)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tts-stress-"));
+  try {
+    const models = join(dir, ".tools", "tts", "models");
+    const bin = join(dir, ".tools", "tts", "bin");
+    mkdirSync(models, { recursive: true });
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(models, "ru_RU-irina-medium.onnx"), Buffer.from([1]));
+    writeFileSync(join(bin, "placeholder.txt"), "x");
+
+    const fakeRuaccent = join(bin, "fake-ruaccent-python.cjs");
+    writeFileSync(
+      fakeRuaccent,
+      `#!/usr/bin/env node
+const fs = require("fs");
+let input = ""; process.stdin.on("data", d => input += d); process.stdin.on("end", () => {
+  if (process.env.FAKE_RU_LOG) fs.writeFileSync(process.env.FAKE_RU_LOG, input);
+  process.stdout.write("Прив+ет! +Это пров+ерка.");
+});`,
+    );
+    chmodSync(fakeRuaccent, 0o755);
+    const fakeRuScript = join(bin, "ruaccent_text.py");
+    writeFileSync(fakeRuScript, "# fake\n");
+
+    const fakePiperAccent = join(bin, "fake-piper-accent-python.cjs");
+    writeFileSync(
+      fakePiperAccent,
+      `#!/usr/bin/env node
+const fs = require("fs");
+let input = ""; process.stdin.on("data", d => input += d); process.stdin.on("end", () => {
+  if (process.env.FAKE_PIPER_ACCENT_LOG) fs.writeFileSync(process.env.FAKE_PIPER_ACCENT_LOG, input);
+  process.stdout.write("[[prʲivʲˈet ˈɛtə prʌvʲˈerka]]");
+});`,
+    );
+    chmodSync(fakePiperAccent, 0o755);
+    const fakePiperAccentScript = join(bin, "piper_accent.py");
+    writeFileSync(fakePiperAccentScript, "# fake\n");
+
+    const fakePiper = join(bin, "fake-piper.cjs");
+    writeFileSync(
+      fakePiper,
+      `#!/usr/bin/env node
+const fs = require("fs");
+const a = process.argv.slice(2);
+let input = ""; process.stdin.on("data", d => input += d); process.stdin.on("end", () => {
+  if (process.env.FAKE_PIPER_STDIN) fs.writeFileSync(process.env.FAKE_PIPER_STDIN, input);
+  const out = a[a.indexOf("--output_file") + 1];
+  ${wavScriptBody()}
+  writeWav(out); process.exit(0);
+});`,
+    );
+    chmodSync(fakePiper, 0o755);
+    const ruLog = join(dir, "ru.log");
+    const accentLog = join(dir, "accent.log");
+    const piperLog = join(dir, "piper.log");
+    process.env.FAKE_RU_LOG = ruLog;
+    process.env.FAKE_PIPER_ACCENT_LOG = accentLog;
+    process.env.FAKE_PIPER_STDIN = piperLog;
+    const res = await synthesizeSpeech(
+      { text: "Привет! Это проверка.", voice: "irina", engine: "piper", stress: "on" },
+      {
+        modelsDir: models,
+        outDir: ".tools/tts/out",
+        piperBin: fakePiper,
+        piperPython: fakePiperAccent,
+        piperAccentScript: fakePiperAccentScript,
+        ruaccentPython: fakeRuaccent,
+        ruaccentScript: fakeRuScript,
+        ruaccentCache: join(dir, "ru-cache"),
+        ffmpegBin: "ffmpeg",
+      },
+      dir,
+      { ...process.env, PATH: process.env.PATH ?? "" },
+    );
+    assert.equal(res.engine, "piper");
+    assert.equal(res.stress, "ruaccent");
+    assert.ok(res.knobs.includes("stress=ruaccent"));
+    assert.ok(res.knobs.includes("piper_phonemes=true"));
+    assert.equal(readFileSync(ruLog, "utf8"), "Привет! Это проверка.");
+    assert.equal(readFileSync(accentLog, "utf8"), "Прив+ет! +Это пров+ерка.");
+    assert.equal(readFileSync(piperLog, "utf8"), "[[prʲivʲˈet ˈɛtə prʌvʲˈerka]]");
+
+    // Silero receives accented text with '+' directly
+    const fakeSileroPython = join(bin, "fake-silero-python.cjs");
+    writeFileSync(
+      fakeSileroPython,
+      `#!/usr/bin/env node
+const fs = require("fs");
+const a = process.argv.slice(2);
+const txt = a[a.indexOf("-i") + 1];
+if (process.env.FAKE_SILERO_TXT) fs.writeFileSync(process.env.FAKE_SILERO_TXT, fs.readFileSync(txt, "utf8"));
+const out = a[a.indexOf("-o") + 1];
+${wavScriptBody()}
+writeWav(out);`,
+    );
+    chmodSync(fakeSileroPython, 0o755);
+    const sileroTxtLog = join(dir, "silero.txt");
+    process.env.FAKE_SILERO_TXT = sileroTxtLog;
+    const resSi = await synthesizeSpeech(
+      { text: "Привет! Это проверка.", engine: "silero", voice: "baya", rate: 1.5, stress: "on" },
+      {
+        outDir: ".tools/tts/out",
+        sileroPython: fakeSileroPython,
+        ruaccentPython: fakeRuaccent,
+        ruaccentScript: fakeRuScript,
+        ruaccentCache: join(dir, "ru-cache"),
+        ffmpegBin: "ffmpeg",
+      },
+      dir,
+      { ...process.env, PATH: process.env.PATH ?? "" },
+    );
+    assert.equal(resSi.engine, "silero");
+    assert.equal(resSi.voice, "baya");
+    assert.equal(resSi.stress, "ruaccent");
+    assert.equal(readFileSync(sileroTxtLog, "utf8"), "Прив+ет! +Это пров+ерка.");
+    assert.ok(resSi.knobs.includes("stress=ruaccent"));
+    assert.ok(resSi.knobs.includes("rate=1.5"));
+
+    // stress=on without ruaccent is a clear error
+    delete process.env.FAKE_RU_LOG;
+    await assert.rejects(
+      () =>
+        synthesizeSpeech(
+          { text: "Привет", engine: "espeak", stress: "on" },
+          { outDir: ".tools/tts/out", ruaccentPython: "/nonexistent/ruaccent-python", ruaccentScript: "/nonexistent/ruaccent.py" },
+          dir,
+          { PATH: "/nonexistent" },
+        ),
+      /Stress analysis \(ruaccent\) is required but unavailable/,
+    );
+  } finally {
+    delete process.env.FAKE_RU_LOG;
+    delete process.env.FAKE_PIPER_ACCENT_LOG;
+    delete process.env.FAKE_PIPER_STDIN;
+    delete process.env.FAKE_SILERO_TXT;
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -117,6 +117,9 @@ def tools_paths(args: argparse.Namespace) -> dict[str, Path]:
         "espeak": tts / "espeak",
         "ffmpeg": tts / "ffmpeg",
         "out": tts / "out",
+        "ruaccent": tts / "ruaccent",
+        "ruaccent_python": tts / "ruaccent" / "venv" / ("Scripts/python.exe" if win else "bin/python"),
+        "ruaccent_cache": tts / "ruaccent" / "cache",
         "python": tts / "venv" / ("Scripts/python.exe" if win else "bin/python"),
         "piper": tts / "venv" / ("Scripts/piper.exe" if win else "bin/piper"),
         "espeak_wrapper": tts / "bin" / ("espeak-ng.exe" if win else "espeak-ng"),
@@ -327,7 +330,40 @@ def install_ffmpeg(paths: dict[str, Path], force: bool) -> Path:
     )
 
 
-def verify(paths: dict[str, Path], piper: Path | None, models: list[Path], espeak: Path | None, ffmpeg: Path | None) -> bool:
+def install_ruaccent(paths: dict[str, Path], force: bool) -> Path:
+    base: Path = paths["ruaccent"]
+    venv_dir = base / "venv"
+    py: Path = paths["ruaccent_python"]
+    cache: Path = paths["ruaccent_cache"]
+    base.mkdir(parents=True, exist_ok=True)
+    cache.mkdir(parents=True, exist_ok=True)
+    if force and venv_dir.exists():
+        shutil.rmtree(venv_dir)
+    if not py.exists():
+        log(f"creating ruaccent venv: {venv_dir}")
+        venv.EnvBuilder(with_pip=True).create(venv_dir)
+    r = run(
+        [str(py), "-m", "pip", "install", "--no-cache-dir", "--disable-pip-version-check", "--upgrade", "ruaccent"],
+        env={"PIP_CACHE_DIR": str(Path(tempfile.gettempdir()) / "opencode-tts-pip-cache")},
+        timeout=900,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"pip install ruaccent failed:\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}")
+    script = Path(__file__).resolve().parent / "ruaccent_text.py"
+    v = subprocess.run(
+        [str(py), str(script), "--cache", str(cache), "--text", "Привет! Это проверка ударений и ёлки."],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        env={**os.environ, "RUACCENT_CACHE": str(cache)},
+    )
+    if v.returncode != 0 or "+" not in v.stdout:
+        raise RuntimeError(f"ruaccent verification failed: {v.stderr[-500:] or v.stdout[-500:]}")
+    log(f"ruaccent ready: {py} (cache {cache})")
+    return py
+
+
+def verify(paths: dict[str, Path], piper: Path | None, models: list[Path], espeak: Path | None, ffmpeg: Path | None, ruaccent_python: Path | None = None) -> bool:
     ok = True
     log("--- verification ---")
     if piper:
@@ -337,6 +373,21 @@ def verify(paths: dict[str, Path], piper: Path | None, models: list[Path], espea
         log(f"models: {len(onnx)} ready ({', '.join(m.name for m in onnx)})")
         if not onnx:
             ok = False
+    if ruaccent_python and ruaccent_python.exists():
+        script = Path(__file__).resolve().parent / "ruaccent_text.py"
+        rr = subprocess.run(
+            [str(ruaccent_python), str(script), "--cache", str(paths["ruaccent_cache"]), "--text", "Замок висит на двери."],
+            capture_output=True, text=True, timeout=300,
+            env={**os.environ, "RUACCENT_CACHE": str(paths["ruaccent_cache"])},
+        )
+        good = rr.returncode == 0 and "+" in rr.stdout
+        log(f"ruaccent: {ruaccent_python} -> {good}")
+        if good:
+            log(f"ruaccent sample: {rr.stdout.strip()}")
+        ok = ok and good
+    else:
+        log("ruaccent: NOT FOUND (stress analysis unavailable)")
+        ok = False
     if espeak:
         good = check_cmd([str(espeak), "--version"])
         log(f"espeak-ng: {espeak} -> {good}")
@@ -417,6 +468,7 @@ def main() -> int:
     ap.add_argument("--skip-models", action="store_true", help="Do not download voice models")
     ap.add_argument("--skip-espeak", action="store_true", help="Do not install espeak-ng fallback")
     ap.add_argument("--skip-ffmpeg", action="store_true", help="Do not install ffmpeg")
+    ap.add_argument("--skip-ruaccent", action="store_true", help="Do not install ruaccent stress analyzer")
     ap.add_argument("--verify-only", action="store_true", help="Only verify existing installation")
     ap.add_argument("--no-verify", action="store_true", help="Skip verification")
     ap.add_argument("--force", action="store_true", help="Reinstall piper venv / redownload missing artifacts")
@@ -430,6 +482,7 @@ def main() -> int:
     models: list[Path] = []
     espeak: Path | None = None
     ffmpeg: Path | None = None
+    ruaccent_python: Path | None = None
 
     try:
         if not args.verify_only:
@@ -441,6 +494,8 @@ def main() -> int:
                 espeak = install_espeak_windows(paths) if sys.platform == "win32" else install_espeak_linux(paths)
             if not args.skip_ffmpeg:
                 ffmpeg = install_ffmpeg(paths, args.force)
+            if not args.skip_ruaccent:
+                ruaccent_python = install_ruaccent(paths, args.force)
 
         # detect existing if verify-only or skipped
         if piper is None and paths["piper"].exists():
@@ -465,6 +520,8 @@ def main() -> int:
                 exe = next(paths["espeak"].rglob("espeak-ng.exe" if sys.platform == "win32" else "espeak-ng"), None)
                 if exe and check_cmd([str(exe), "--version"]):
                     espeak = exe
+        if ruaccent_python is None and paths["ruaccent_python"].exists():
+            ruaccent_python = paths["ruaccent_python"]
         if ffmpeg is None:
             cand = shutil.which("ffmpeg")
             if cand and has_ffmpeg_opus(cand):
@@ -483,6 +540,8 @@ def main() -> int:
             "espeak_bin": str(espeak) if espeak else None,
             "ffmpeg_bin": str(ffmpeg) if ffmpeg else None,
             "out_dir": str(paths["out"]),
+            "ruaccent_python": str(ruaccent_python) if ruaccent_python else None,
+            "ruaccent_cache": str(paths["ruaccent_cache"]),
         }
         # better piper_model: first .onnx
         onnx_files = [m for m in models if m.suffix == ".onnx"]
@@ -493,7 +552,7 @@ def main() -> int:
 
         if args.no_verify:
             return 0
-        ok = verify(paths, piper, models, espeak, ffmpeg)
+        ok = verify(paths, piper, models, espeak, ffmpeg, ruaccent_python)
         return 0 if ok else 1
     except Exception as e:
         log(f"ERROR: {e}")

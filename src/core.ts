@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 export type TtsFormantMode = "preserved" | "shifted";
 
@@ -98,6 +99,10 @@ export interface TtsRequest {
   espeak_range?: number;
   espeakRange?: number;
   ssml?: boolean;
+  /** Run text through ruaccent before synthesis: auto (default, if installed), on, off. */
+  stress?: string | boolean;
+  /** Alias for stress. */
+  ruaccent?: string | boolean;
 }
 
 export interface TtsPluginOptions extends TtsRequest {
@@ -109,6 +114,18 @@ export interface TtsPluginOptions extends TtsRequest {
   espeakBin?: string;
   ffmpegBin?: string;
   timeoutMs?: number;
+  ruaccentPython?: string;
+  ruaccentScript?: string;
+  ruaccentCache?: string;
+  piperPython?: string;
+  piperAccentScript?: string;
+  rhvoiceBin?: string;
+  rhvoiceVoice?: string;
+  sileroPython?: string;
+  sileroScript?: string;
+  sileroModel?: string;
+  sileroVoice?: string;
+  sileroCacheDir?: string;
 }
 
 export interface InstalledPaths {
@@ -119,10 +136,16 @@ export interface InstalledPaths {
   espeak_bin?: string;
   ffmpeg_bin?: string;
   out_dir?: string;
+  ruaccent_python?: string;
+  ruaccent_cache?: string;
+  rhvoice_bin?: string;
+  silero_python?: string;
+  silero_script?: string;
+  silero_cache?: string;
 }
 
 export interface TtsCandidate {
-  kind: "piper" | "espeak";
+  kind: "piper" | "espeak" | "rhvoice" | "silero";
   bin: string;
   model?: string;
 }
@@ -138,6 +161,19 @@ export interface ResolvedTtsSettings {
   ffmpegBin: string;
   timeoutMs: number;
   engineOpt: string;
+  stressMode: "auto" | "on" | "off";
+  ruaccentPython: string;
+  ruaccentScript: string;
+  ruaccentCache: string;
+  piperPython: string;
+  piperAccentScript: string;
+  rhvoiceBin: string;
+  rhvoiceVoice: string;
+  sileroPython: string;
+  sileroScript: string;
+  sileroModel: string;
+  sileroVoice: string;
+  sileroCacheDir: string;
   characterName?: string;
   characterKey?: string;
   rate: number;
@@ -171,9 +207,10 @@ export interface SpawnResult {
 export interface SynthesisResult {
   path: string;
   bytes: number;
-  engine: "piper" | "espeak";
+  engine: "piper" | "espeak" | "rhvoice" | "silero";
   voice: string;
   character?: string;
+  stress: "ruaccent" | "off";
   knobs: string[];
 }
 
@@ -398,8 +435,18 @@ export function resolveTtsSettings(
 
   const engineRaw = firstStr(input.engine, options.engine, env.TTS_ENGINE, installed.engine) ?? "auto";
   const engineOpt = engineRaw.toLowerCase().replace(/_/g, "-").replace(/^espeakng$/, "espeak-ng");
-  if (!["auto", "piper", "espeak-ng", "espeak"].includes(engineOpt)) {
-    throw new Error('engine must be "auto", "piper", "espeak-ng" or "espeak"');
+  if (!["auto", "piper", "espeak-ng", "espeak", "rhvoice", "silero"].includes(engineOpt)) {
+    throw new Error('engine must be "auto", "piper", "espeak-ng", "espeak", "rhvoice" or "silero"');
+  }
+  const rawStress = input.stress ?? input.ruaccent ?? options.stress ?? options.ruaccent ?? env.TTS_STRESS ?? env.TTS_RUACCENT ?? "auto";
+  let stressMode: "auto" | "on" | "off";
+  if (typeof rawStress === "boolean") stressMode = rawStress ? "on" : "off";
+  else {
+    const v = String(rawStress).trim().toLowerCase();
+    if (["on", "true", "yes", "1", "force"].includes(v)) stressMode = "on";
+    else if (["off", "false", "no", "0", "none"].includes(v)) stressMode = "off";
+    else if (["auto", ""].includes(v)) stressMode = "auto";
+    else throw new Error('stress/ruaccent must be "auto", "on" or "off"');
   }
 
   const outDirRaw = firstStr(options.outDir, env.TTS_OUT_DIR, installed.out_dir) ?? ".tools/tts/out";
@@ -454,6 +501,114 @@ export function resolveTtsSettings(
     ) ?? "ffmpeg";
 
   const timeoutMs = Math.max(1000, Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 60_000);
+
+  const repoScript = (name: string): string => {
+    try {
+      return fileURLToPath(new URL(`../scripts/${name}`, import.meta.url));
+    } catch {
+      return join(projectDir, "scripts", name);
+    }
+  };
+  const win = process.platform === "win32";
+  const localRuaccentPython = existingFirst([
+    win ? join(ttsRoot, "ruaccent", "venv", "Scripts", "python.exe") : join(ttsRoot, "ruaccent", "venv", "bin", "python"),
+  ]);
+  const ruaccentPython = resolveBin(
+    projectDir,
+    firstStr(
+      options.ruaccentPython,
+      env.TTS_RUACCENT_PYTHON,
+      env.TG_AGENT_RUACCENT_PYTHON,
+      installed.ruaccent_python,
+      localRuaccentPython,
+      win ? "python" : "python3",
+    ),
+  )!;
+  const ruaccentScript = resolveProjectPath(
+    projectDir,
+    firstStr(options.ruaccentScript, env.TTS_RUACCENT_SCRIPT, repoScript("ruaccent_text.py"))!,
+  );
+  const ruaccentCacheRaw = firstStr(
+    options.ruaccentCache,
+    env.TTS_RUACCENT_CACHE,
+    env.TG_AGENT_RUACCENT_CACHE,
+    installed.ruaccent_cache,
+  );
+  const ruaccentCache = resolveProjectPath(projectDir, ruaccentCacheRaw ?? join(ttsRoot, "ruaccent", "cache"));
+  const siblingPiperPython = (() => {
+    try {
+      const d = dirname(piperBin);
+      const p = join(d, win ? "python.exe" : "python");
+      return existsSync(p) ? p : undefined;
+    } catch {
+      return undefined;
+    }
+  })();
+  const localVenvPython = existingFirst([
+    win ? join(ttsRoot, "venv", "Scripts", "python.exe") : join(ttsRoot, "venv", "bin", "python"),
+  ]);
+  const piperPython = resolveBin(
+    projectDir,
+    firstStr(
+      options.piperPython,
+      env.TTS_PIPER_PYTHON,
+      siblingPiperPython,
+      localVenvPython,
+      win ? "python" : "python3",
+    ),
+  )!;
+  const piperAccentScript = resolveProjectPath(
+    projectDir,
+    firstStr(options.piperAccentScript, env.TTS_PIPER_ACCENT_SCRIPT, repoScript("piper_accent.py"))!,
+  );
+
+  const localRhvoice = existingFirst([win ? join(ttsRoot, "bin", "rhvoice-test.exe") : join(ttsRoot, "bin", "rhvoice-test")]);
+  const rhvoiceBin = resolveBin(
+    projectDir,
+    firstStr(options.rhvoiceBin, env.TTS_RHVVOICE_BIN, env.TG_AGENT_RHVVOICE_BIN, installed.rhvoice_bin, localRhvoice) ??
+      "rhvoice-test",
+  )!;
+  const rhvoiceVoice =
+    firstStr(
+      input.voice,
+      engineOpt === "rhvoice" ? options.voice : undefined,
+      options.rhvoiceVoice,
+      env.TTS_RHVVOICE_VOICE,
+      env.TG_AGENT_RHVVOICE_VOICE,
+    ) ?? "elena";
+
+  const localSileroPython = existingFirst([
+    win ? join(ttsRoot, "silero", "venv", "Scripts", "python.exe") : join(ttsRoot, "silero", "venv", "bin", "python"),
+  ]);
+  const sileroPython = resolveBin(
+    projectDir,
+    firstStr(
+      options.sileroPython,
+      env.TTS_SILERO_PYTHON,
+      env.TG_AGENT_SILERO_PYTHON,
+      installed.silero_python,
+      localSileroPython,
+      win ? "python" : "python3",
+    ),
+  )!;
+  const sileroScript = resolveProjectPath(
+    projectDir,
+    firstStr(options.sileroScript, env.TTS_SILERO_SCRIPT, installed.silero_script, repoScript("silero_tts.py"))!,
+  );
+  const sileroModel = firstStr(options.sileroModel, env.TTS_SILERO_MODEL, "v4_ru")!;
+  const sileroVoice =
+    firstStr(
+      input.voice,
+      engineOpt === "silero" ? options.voice : undefined,
+      options.sileroVoice,
+      env.TTS_SILERO_VOICE,
+      env.TG_AGENT_SILERO_VOICE,
+    ) ?? "aidar";
+  const sileroCacheDir = resolveProjectPath(
+    projectDir,
+    firstStr(options.sileroCacheDir, env.TTS_SILERO_CACHE, installed.silero_cache) ?? join(ttsRoot, "silero", "cache"),
+  );
+
   const candidates: TtsCandidate[] = [];
   const configErrors: string[] = [];
   const addPiper = () => {
@@ -468,6 +623,8 @@ export function resolveTtsSettings(
       }
     }
   };
+  const addRhvoice = () => candidates.push({ kind: "rhvoice", bin: rhvoiceBin });
+  const addSilero = () => candidates.push({ kind: "silero", bin: sileroPython });
   const override = resolveBin(projectDir, firstStr(env.TTS_BIN, env.TG_AGENT_TTS_BIN));
   if (override) {
     const looksPiper =
@@ -485,6 +642,10 @@ export function resolveTtsSettings(
     addPiper();
   } else if (engineOpt === "espeak-ng" || engineOpt === "espeak") {
     addEspeak();
+  } else if (engineOpt === "rhvoice") {
+    addRhvoice();
+  } else if (engineOpt === "silero") {
+    addSilero();
   } else {
     addPiper();
     addEspeak();
@@ -504,6 +665,19 @@ export function resolveTtsSettings(
     ffmpegBin,
     timeoutMs,
     engineOpt,
+    stressMode,
+    ruaccentPython,
+    ruaccentScript,
+    ruaccentCache,
+    piperPython,
+    piperAccentScript,
+    rhvoiceBin,
+    rhvoiceVoice,
+    sileroPython,
+    sileroScript,
+    sileroModel,
+    sileroVoice,
+    sileroCacheDir,
     characterName,
     characterKey,
     rate,
@@ -552,7 +726,37 @@ export function buildEspeakArgs(settings: ResolvedTtsSettings, txtPath: string, 
   return args;
 }
 
-export function buildFfmpegFilters(settings: ResolvedTtsSettings, useRubberband: boolean): string {
+export function buildRhvoiceArgs(settings: ResolvedTtsSettings, txtPath: string, wavPath: string): string[] {
+  const args = ["-p", settings.rhvoiceVoice, "-i", txtPath, "-o", wavPath];
+  if (Math.abs(settings.rate - 1) > 1e-9) args.push("-r", String(Math.round(settings.rate * 100)));
+  if (settings.volume !== undefined) args.push("-v", String(Math.round(Math.min(200, Math.max(0, settings.volume * 100)))));
+  if (settings.ssml) args.push("-s");
+  return args;
+}
+
+export function buildSileroArgs(settings: ResolvedTtsSettings, txtPath: string, wavPath: string): string[] {
+  return [
+    settings.sileroScript,
+    "-p",
+    settings.sileroVoice,
+    "-i",
+    txtPath,
+    "-o",
+    wavPath,
+    "--sample-rate",
+    "48000",
+    "--model",
+    settings.sileroModel,
+    "--cache-dir",
+    settings.sileroCacheDir,
+  ];
+}
+
+export function buildFfmpegFilters(
+  settings: ResolvedTtsSettings,
+  useRubberband: boolean,
+  engine?: string,
+): string {
   const filters: string[] = [];
   if (Math.abs(settings.pitch) > 1e-9) {
     const factor = 2 ** (settings.pitch / 12);
@@ -563,6 +767,23 @@ export function buildFfmpegFilters(settings: ResolvedTtsSettings, useRubberband:
         `aresample=44100,asetrate=${(44100 * factor).toFixed(3)},aresample=44100,atempo=${(1 / factor).toFixed(6)}`,
       );
     }
+  }
+  if (engine === "silero" && Math.abs(settings.rate - 1) > 1e-9) {
+    const atempoChain = (rate: number): string[] => {
+      const out: string[] = [];
+      let left = rate;
+      while (left > 2) {
+        out.push("atempo=2");
+        left /= 2;
+      }
+      while (left < 0.5) {
+        out.push("atempo=0.5");
+        left /= 0.5;
+      }
+      out.push(`atempo=${left.toFixed(6)}`);
+      return out;
+    };
+    filters.push(...atempoChain(settings.rate));
   }
   if (Math.abs(settings.resonance) > 1e-9) {
     filters.push(`equalizer=f=300:t=q:w=1.2:g=${settings.resonance}`);
@@ -652,7 +873,88 @@ export async function synthesizeSpeech(
   const txtPath = join(settings.outDir, `tts_${stamp}.txt`);
   const wavPath = join(settings.outDir, `tts_${stamp}.wav`);
   const oggPath = join(settings.outDir, `tts_${stamp}.ogg`);
-  writeFileSync(txtPath, settings.text, "utf8");
+  const cleanupTemp = () => {
+    for (const p of [txtPath, wavPath]) {
+      try {
+        if (existsSync(p)) unlinkSync(p);
+      } catch {
+        // ignore
+      }
+    }
+  };
+  const originalText = settings.text;
+  let accentText = originalText;
+  let accentUsed = false;
+
+  // Optional ruaccent pass: '+' before stressed vowel and restored ё.
+  if (settings.stressMode !== "off" && /[А-Яа-яЁё]/.test(originalText)) {
+    const ruOk = existsSync(settings.ruaccentPython) && existsSync(settings.ruaccentScript);
+    if (!ruOk) {
+      if (settings.stressMode === "on") {
+        cleanupTemp();
+        throw new Error(
+          `Stress analysis (ruaccent) is required but unavailable: python="${settings.ruaccentPython}", ` +
+            `script="${settings.ruaccentScript}". Run scripts/install_tts.py or set ruaccentPython/ruaccentScript ` +
+            "(TTS_RUACCENT_PYTHON).",
+        );
+      }
+    } else {
+      const rr = await run(
+        settings.ruaccentPython,
+        [settings.ruaccentScript, "--cache", settings.ruaccentCache],
+        originalText,
+        settings.timeoutMs,
+        deps.signal,
+      );
+      if (!rr.error && rr.code === 0 && rr.stdout.trim()) {
+        accentText = rr.stdout.trim();
+        accentUsed = true;
+      } else if (settings.stressMode === "on") {
+        cleanupTemp();
+        const detail = rr.error?.message ?? (rr.stderr.trim() || `exit ${rr.code}`);
+        throw new Error(`ruaccent failed: ${detail}`);
+      }
+    }
+  }
+
+  // Piper's espeak-ng phonemizer would speak literal '+' as "плюс": convert accented text to
+  // piper [[raw phonemes]] blocks with stress relocated to the ruaccent-selected vowel.
+  let piperText = originalText;
+  let piperAccentOk = false;
+  if (accentUsed && settings.candidates.some((c) => c.kind === "piper")) {
+    const canConvert = existsSync(settings.piperPython) && existsSync(settings.piperAccentScript);
+    if (!canConvert) {
+      if (settings.stressMode === "on") {
+        cleanupTemp();
+        throw new Error(
+          `Piper stress conversion is required but unavailable: python="${settings.piperPython}", ` +
+            `script="${settings.piperAccentScript}".`,
+        );
+      }
+    } else {
+      const pr = await run(
+        settings.piperPython,
+        [settings.piperAccentScript],
+        accentText,
+        settings.timeoutMs,
+        deps.signal,
+      );
+      if (!pr.error && pr.code === 0 && pr.stdout.trim().startsWith("[[")) {
+        piperText = pr.stdout.trim();
+        piperAccentOk = true;
+      } else if (settings.stressMode === "on") {
+        cleanupTemp();
+        const detail = pr.error?.message ?? (pr.stderr.trim() || `exit ${pr.code}`);
+        throw new Error(`Piper accent conversion failed: ${detail}`);
+      }
+    }
+  }
+
+  const candidateTextFor = (cand: TtsCandidate): string => {
+    if (cand.kind === "piper") return piperAccentOk ? piperText : originalText;
+    if (cand.kind === "espeak") return accentUsed ? accentText.replace(/\+/g, "") : originalText;
+    return accentUsed ? accentText : originalText;
+  };
 
   const synthErrors = [...settings.configErrors];
   let synthesizedBy: TtsCandidate | undefined;
@@ -662,10 +964,26 @@ export async function synthesizeSpeech(
     } catch {
       // ignore
     }
-    const r =
-      cand.kind === "piper"
-        ? await run(cand.bin, buildPiperArgs(settings, cand.model!, wavPath), settings.text, settings.timeoutMs, deps.signal)
-        : await run(cand.bin, buildEspeakArgs(settings, txtPath, wavPath), undefined, settings.timeoutMs, deps.signal);
+    const candText = candidateTextFor(cand);
+    let r: SpawnResult;
+    if (cand.kind === "piper") {
+      r = await run(
+        cand.bin,
+        buildPiperArgs(settings, cand.model!, wavPath),
+        candText,
+        settings.timeoutMs,
+        deps.signal,
+      );
+    } else {
+      writeFileSync(txtPath, candText, "utf8");
+      const args =
+        cand.kind === "espeak"
+          ? buildEspeakArgs(settings, txtPath, wavPath)
+          : cand.kind === "rhvoice"
+            ? buildRhvoiceArgs(settings, txtPath, wavPath)
+            : buildSileroArgs(settings, txtPath, wavPath);
+      r = await run(cand.bin, args, undefined, settings.timeoutMs, deps.signal);
+    }
     const enoent = r.error && (r.error as any).code === "ENOENT";
     if (enoent) {
       synthErrors.push(`${cand.bin}: not found`);
@@ -679,16 +997,11 @@ export async function synthesizeSpeech(
     break;
   }
   if (!synthesizedBy) {
-    for (const p of [txtPath, wavPath]) {
-      try {
-        if (existsSync(p)) unlinkSync(p);
-      } catch {
-        // ignore
-      }
-    }
+    cleanupTemp();
     throw new Error(
-      `Local TTS is unavailable (piper/espeak-ng/espeak): ${synthErrors.join("; ") || "binary not found"}. ` +
-        "Run scripts/install_tts.py or set options/modelsDir/piperBin/espeakBin (TTS_PIPER_* / TTS_ESPEAK_BIN).",
+      `Local TTS is unavailable (piper/espeak-ng/rhvoice/silero): ${synthErrors.join("; ") || "binary not found"}. ` +
+        "Run scripts/install_tts.py or set options (modelsDir/piperBin/espeakBin/rhvoiceBin/sileroPython) " +
+        "or env TTS_PIPER_* / TTS_ESPEAK_BIN / TTS_RHVVOICE_BIN / TTS_SILERO_PYTHON.",
     );
   }
 
@@ -717,19 +1030,13 @@ export async function synthesizeSpeech(
       settings.timeoutMs,
       deps.signal,
     );
-  let chain = buildFfmpegFilters(settings, true);
+  let chain = buildFfmpegFilters(settings, true, synthesizedBy.kind);
   let ff = await runFfmpeg(chain);
   if ((ff.error || ff.code !== 0) && chain.includes("rubberband=")) {
-    chain = buildFfmpegFilters(settings, false);
+    chain = buildFfmpegFilters(settings, false, synthesizedBy.kind);
     ff = await runFfmpeg(chain);
   }
-  for (const p of [txtPath, wavPath]) {
-    try {
-      if (existsSync(p)) unlinkSync(p);
-    } catch {
-      // ignore
-    }
-  }
+  cleanupTemp();
   if (ff.error || ff.code !== 0 || !existsSync(oggPath) || statSync(oggPath).size === 0) {
     try {
       if (existsSync(oggPath)) unlinkSync(oggPath);
@@ -740,9 +1047,17 @@ export async function synthesizeSpeech(
     throw new Error(`TTS: ffmpeg failed to convert voice to ogg/opus: ${detail}`);
   }
 
+  const stressApplied = accentUsed && (synthesizedBy.kind === "piper" ? piperAccentOk : true);
   const usedVoice =
-    synthesizedBy.kind === "piper" ? basename(synthesizedBy.model!).replace(/\.onnx$/i, "") : settings.espeakVoice;
+    synthesizedBy.kind === "piper"
+      ? basename(synthesizedBy.model!).replace(/\.onnx$/i, "")
+      : synthesizedBy.kind === "espeak"
+        ? settings.espeakVoice
+        : synthesizedBy.kind === "rhvoice"
+          ? settings.rhvoiceVoice
+          : settings.sileroVoice;
   const knobs: string[] = [];
+  if (stressApplied) knobs.push("stress=ruaccent");
   if (settings.characterName) knobs.push(`character=${settings.characterName}`);
   if (settings.rate !== 1) knobs.push(`rate=${settings.rate}`);
   if (settings.pitch !== 0) knobs.push(`pitch=${settings.pitch}st`);
@@ -756,11 +1071,14 @@ export async function synthesizeSpeech(
     if (settings.noiseW !== undefined) knobs.push(`noise_w=${settings.noiseW}`);
     if (settings.sentenceSilence !== undefined) knobs.push(`sentence_silence=${settings.sentenceSilence}`);
     if (settings.speaker !== undefined) knobs.push(`speaker=${settings.speaker}`);
-  } else {
+    if (stressApplied) knobs.push("piper_phonemes=true");
+  } else if (synthesizedBy.kind === "espeak") {
     knobs.push(`espeak_speed=${settings.espeakSpeed}`);
     if (settings.espeakPitch !== undefined) knobs.push(`espeak_pitch=${settings.espeakPitch}`);
     if (settings.espeakRange !== undefined) knobs.push(`espeak_range=${settings.espeakRange}`);
     if (settings.ssml) knobs.push("ssml");
+  } else if (synthesizedBy.kind === "silero") {
+    knobs.push(`silero_model=${settings.sileroModel}`);
   }
   return {
     path: oggPath,
@@ -768,6 +1086,7 @@ export async function synthesizeSpeech(
     engine: synthesizedBy.kind,
     voice: usedVoice,
     character: settings.characterName,
+    stress: stressApplied ? "ruaccent" : "off",
     knobs,
   };
 }

@@ -15,9 +15,11 @@ Telegram agent no longer bundles a TTS hook — it calls this plugin (or sends t
 ```jsonc
 {
   "text": "Привет! Как дела?",
-  "engine": "auto",              // auto | piper | espeak-ng | espeak (auto = piper, fallback espeak)
+  "engine": "auto",              // auto | piper | espeak-ng | espeak | rhvoice | silero
   "voice": "irina",              // piper alias irina/denis/natasha/dmitri/ruslan (or .onnx path),
-                                 // or espeak voice ru / ru+f3
+                                 // espeak voice ru / ru+f3, RHVoice elena/irina/tatiana/aleksandr/anna,
+                                 // or Silero aidar/baya/kseniya/eugene/random
+  "stress": "auto",              // auto | on | off (ruaccent: ё + stress marks; see below)
   "character": "cheerful",       // preset: neutral|cheerful|happy|calm|serious|strict|storyteller|narrator
                                  // + Russian aliases весёлый/радостный/спокойный/строгий/рассказчик
   "rate": 1.1,                   // speed factor 0.25-4 (alias speed)
@@ -78,25 +80,39 @@ The installer (stdlib Python, no root) does:
 1. creates `<project>/.tools/tts/venv` and installs `piper-tts` into it;
 2. downloads Russian piper voices `ru_RU-{irina,denis,natasha,dmitri,ruslan}-medium.onnx`
    (+ `.onnx.json`) from `rhasspy/piper-voices` into `.tools/tts/models/`;
-3. installs `espeak-ng` fallback without root:
+3. creates `.tools/tts/ruaccent/venv` with `ruaccent` (stress + ё restorer), warms model
+   `small` into `.tools/tts/ruaccent/cache` (~143 MB) and verifies stress marks;
+4. installs `espeak-ng` fallback without root:
    - if `espeak-ng` is in `PATH`, uses it;
    - on Debian/Ubuntu downloads `espeak-ng`, `libespeak-ng1`, `libpcaudio0`, `libsonic0`,
      `espeak-ng-data` via `apt-get download` and extracts with `dpkg-deb -x` into
      `.tools/tts/espeak/`, creating wrapper `.tools/tts/bin/espeak-ng`;
    - otherwise prints manual instructions;
-4. ensures `ffmpeg` with `libopus` in `PATH`; if missing, on Linux x86_64 downloads a static
+5. ensures `ffmpeg` with `libopus` in `PATH`; if missing, on Linux x86_64 downloads a static
    build into `.tools/tts/ffmpeg/` (other platforms use package manager / `ffmpegBin`);
-5. writes `.tools/tts/tts_paths.json` (used by the plugin as default paths);
-6. verifies: runs piper/espeak on a test phrase, converts to ogg/opus with ffmpeg, checks
-   sizes and reports `verification: OK`.
+6. writes `.tools/tts/tts_paths.json` (used by the plugin as default paths, including
+   `ruaccent_python`/`ruaccent_cache`);
+7. verifies: runs piper/espeak/ruaccent on test phrases, converts to ogg/opus with ffmpeg,
+   checks sizes and reports `verification: OK`.
 
 Useful installer flags: `--project DIR`, `--tools-dir .tools`, `--voices irina,denis`,
-`--skip-piper`, `--skip-models`, `--skip-espeak`, `--skip-ffmpeg`, `--verify-only`,
-`--no-verify`, `--force`. Re-running is safe/idempotent.
+`--skip-piper`, `--skip-models`, `--skip-espeak`, `--skip-ffmpeg`, `--skip-ruaccent`,
+`--verify-only`, `--no-verify`, `--force`. Re-running is safe/idempotent.
 
 > Optional extras (RHVoice, Silero TTS) are not installed by default — they are heavier and
-> not required for the piper/espeak pipeline. On the author's GoodPC they are installed
-> separately in `.tools/tts/rhvoice` / `.tools/tts/silero` for samples.
+> not required for the piper/espeak pipeline. They are supported as engines `rhvoice` and
+> `silero` if installed into `.tools/tts/`:
+>
+> - **RHVoice** (Linux, no root): download/extract `rhvoice`, `librhvoice-core10`,
+>   `librhvoice-audio2`, `rhvoice-russian` via `apt-get download` + `dpkg-deb -x` into
+>   `.tools/tts/rhvoice`; create a wrapper `.tools/tts/bin/rhvoice-test` using
+>   `bwrap --dev-bind / / --tmpfs /usr/share --ro-bind .../usr/share/RHVoice /usr/share/RHVoice
+>   --tmpfs /etc --ro-bind .../etc/RHVoice /etc/RHVoice env LD_LIBRARY_PATH=... RHVoice-test`.
+>   Voices: `elena`, `irina`, `tatiana`, `aleksandr`, `anna`, etc.
+> - **Silero TTS v4_ru** (CPU): `python3 -m venv .tools/tts/silero/venv`, install `torch`
+>   from `https://download.pytorch.org/whl/cpu` + `numpy` + `omegaconf`; first run downloads
+>   `v4_ru` into `.tools/tts/silero/cache` (set `TORCH_HOME`); script is
+>   `scripts/silero_tts.py`. Voices: `aidar`, `baya`, `kseniya`, `eugene`, `random`.
 
 ## Install (Windows)
 
@@ -165,7 +181,12 @@ Run `npm install && npm test && npm run typecheck` in the repo for dev checks.
 | `piperModel` | — | explicit `.onnx` model path (overrides `voice` when no model dir match) |
 | `espeakBin` | `.tools/tts/bin/espeak-ng` or `espeak-ng` in PATH | espeak-ng fallback binary |
 | `ffmpegBin` | `ffmpeg` (or local `.tools/tts/ffmpeg/...`) | ffmpeg binary with libopus |
+| `ruaccentPython` / `ruaccentScript` / `ruaccentCache` | `.tools/tts/ruaccent/venv/bin/python`, `scripts/ruaccent_text.py`, `.tools/tts/ruaccent/cache` | ruaccent stress pipeline (or env `TTS_RUACCENT_PYTHON`/`TTS_RUACCENT_CACHE`) |
+| `piperPython` / `piperAccentScript` | piper venv python, `scripts/piper_accent.py` | piper phoneme stress rewrite (from ruaccent output) |
+| `rhvoiceBin` | `.tools/tts/bin/rhvoice-test` | optional RHVoice CLI (`-p profile -i txt -o wav`; env `TTS_RHVVOICE_BIN`) |
+| `sileroPython` / `sileroScript` / `sileroModel` / `sileroCacheDir` | `.tools/tts/silero/venv/bin/python`, `scripts/silero_tts.py`, `v4_ru`, `.tools/tts/silero/cache` | optional Silero TTS (env `TTS_SILERO_*`) |
 | `timeoutMs` | `60000` | per-command timeout |
+| `stress` / `ruaccent` | `auto` | ruaccent stress/ё pass: `auto` (if installed), `on`, `off` |
 | `engine`, `voice`, `character`, `speaker`, `rate`, `speed`, `pitch`, `formant`, `resonance`, `length_scale`/`lengthScale`, `noise_scale`/`noiseScale`, `noise_w`/`noiseW`, `sentence_silence`/`sentenceSilence`, `volume`, `espeak_pitch`/`espeakPitch`, `espeak_range`/`espeakRange`, `ssml` | see tool | default values for calls (tool args override) |
 
 Environment fallbacks (if not set in config): `TTS_TOOLS_DIR`, `TTS_OUT_DIR`,
@@ -184,7 +205,31 @@ binary override), `TTS_VOICE`, plus legacy `TG_AGENT_PIPER_*` / `TG_AGENT_ESPEAK
 | **piper-tts + ru model** | primary neural TTS | `scripts/install_tts.py` → `.tools/tts/venv` + `.tools/tts/models` | same via `install.ps1` (`Scripts\...`) |
 | **espeak-ng** | fallback TTS, SSML/intonation | PATH or local `.deb` extraction `.tools/tts/bin/espeak-ng` | PATH or MSI administrative extract into `.tools/tts/espeak` |
 | **ffmpeg + libopus** | WAV → ogg/opus, pitch/formant/EQ | PATH or static build in `.tools/tts/ffmpeg` | PATH or downloaded essentials zip in `.tools/tts/ffmpeg` |
-| **RHVoice / Silero (optional)** | extra voices/samples | manually in `.tools/tts/rhvoice`, `.tools/tts/silero` (not required) | install RHVoice/Silero separately |
+| **ruaccent** | Russian stress marks + ё before TTS | `scripts/install_tts.py` → `.tools/tts/ruaccent/venv` + cache (~143 MB) | same via `install.ps1` |
+| **RHVoice / Silero (optional)** | extra voices/engines (`engine: rhvoice|silero`) | see Optional extras above (`.tools/tts/rhvoice`, `.tools/tts/silero`) | install RHVoice/Silero separately |
+
+## Russian stress and ё (ruaccent)
+
+Russian TTS often misplaces stress; the pipeline can run text through
+[ruaccent](https://github.com/Den4ikAI/ruaccent) before synthesis. The option is
+`stress` (alias `ruaccent`): `auto` (default — use ruaccent if installed; silently skip
+otherwise), `on` (require ruaccent, clear error if missing), `off` (disable). Only Russian
+text (`[А-Яа-яЁё]`) is touched; the option also works from `options.stress` /
+`options.ruaccent` and env `TTS_STRESS` / `TTS_RUACCENT`.
+
+- **Silero**: gets accented text directly (`Прив+ет! +Это пров+ерка...`) — Silero supports
+  `+` before the stressed vowel natively.
+- **RHVoice**: gets accented text directly — RHVoice's Russian `stress_marker` understands
+  `+` before the vowel (verified: `З+амок` vs `Зам+ок` produce different audio).
+- **Piper**: espeak-ng phonemizer treats literal `+` as the word «плюс», so accented text is
+  converted by `scripts/piper_accent.py` (piper venv) to piper `[[raw phonemes]]` blocks
+  with the IPA stress mark `ˈ` relocated to the ruaccent-selected vowel; piper then speaks
+  the corrected stress. Result reports `stress=ruaccent` and `piper_phonemes=true`.
+- **espeak-ng**: gets accented text with `+` stripped (ё restoration still applies; native
+  espeak intonation controls `-p`/`-P`/SSML are available separately).
+- Cache: `.tools/tts/ruaccent/cache` (`RUACCENT_CACHE`/`--cache`); model `small` (~143 MB)
+  in `.tools/tts/ruaccent/venv`; install with `scripts/install_tts.py` or manually
+  `python3 -m venv .tools/tts/ruaccent/venv && .tools/tts/ruaccent/venv/bin/pip install ruaccent`.
 
 ## How it works
 
