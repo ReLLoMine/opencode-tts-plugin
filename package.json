@@ -1,0 +1,36 @@
+{
+  "name": "opencode-tts-plugin",
+  "version": "0.1.0",
+  "description": "OpenCode TTS plugin: local piper / espeak-ng / ffmpeg speech synthesis to ogg/opus (voice, character, intonation)",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "node --experimental-transform-types --test test/tts.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.6.7",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  },
+  "license": "MIT",
+  "author": "ReLLoMine",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ReLLoMine/opencode-tts-plugin.git"
+  },
+  "homepage": "https://github.com/ReLLoMine/opencode-tts-plugin#readme",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "tts",
+    "text-to-speech",
+    "piper",
+    "espeak-ng",
+    "ffmpeg",
+    "opus",
+    "ogg"
+  ]
+}
