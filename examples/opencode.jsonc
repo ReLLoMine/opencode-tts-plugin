@@ -5,8 +5,21 @@
       "package": "/absolute/path/to/opencode-tts-plugin",
       "options": {
         "outDir": ".tools/tts/out",
+        "toolsDir": ".tools",
+        "engine": "auto",
         "voice": "aidar",
-        "stress": "auto"
+        "stress": "auto",
+        "character": "neutral",
+        "volume": 1.0,
+        // Optional explicit paths (defaults: .tools/tts via tts_paths.json / auto-discovery):
+        "sileroModel": "v4_ru",
+        "sileroCacheDir": ".tools/tts/silero/cache",
+        "ruaccentCache": ".tools/tts/ruaccent/cache",
+        "timeoutMs": 120000
+        // "ffmpegBin": ".tools/tts/ffmpeg/ffmpeg-7.1-essentials_build/bin/ffmpeg.exe", // Windows example
+        // "espeakBin": ".tools/tts/bin/espeak-ng",
+        // "espeakVoice": "ru",
+        // "sileroVoice": "aidar"
       }
     }
   ]

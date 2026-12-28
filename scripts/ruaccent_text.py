@@ -3,12 +3,23 @@
 
 Input: text on stdin or -i FILE. Output: accented text (utf-8) to stdout.
 Cache defaults to $RUACCENT_CACHE or --cache DIR (set to <project>/.tools/tts/ruaccent/cache).
+Library stdout noise is redirected to stderr so stdout is only the accented text.
 """
 from __future__ import annotations
-import argparse, os, sys
+import argparse, contextlib, os, sys
 from pathlib import Path
 
+
+def _reconfigure_utf8(stream) -> None:
+    try:
+        stream.reconfigure(encoding="utf-8", newline="\n")
+    except Exception:
+        pass
+
+
 def main() -> int:
+    _reconfigure_utf8(sys.stdout)
+    _reconfigure_utf8(sys.stdin)
     ap = argparse.ArgumentParser()
     ap.add_argument("-i", "--input-file")
     ap.add_argument("--text")
@@ -33,10 +44,12 @@ def main() -> int:
     except Exception as e:
         print(f"ruaccent is not installed: {e}", file=sys.stderr)
         return 3
-    acc = RUAccent()
-    acc.load(model=args.model)
-    out = acc.process_all(text.strip())
-    sys.stdout.write(out)
+    with contextlib.redirect_stdout(sys.stderr):
+        acc = RUAccent()
+        acc.load(model=args.model)
+        out = acc.process_all(text.strip())
+    sys.stdout.write(str(out).strip() + "\n")
+    sys.stdout.flush()
     return 0
 
 if __name__ == "__main__":

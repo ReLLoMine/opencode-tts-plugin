@@ -1,6 +1,6 @@
 {
   "name": "opencode-tts-plugin",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "OpenCode Russian TTS plugin: Silero TTS v4_ru + ruaccent stress/ё, espeak-ng fallback, ogg/opus",
   "type": "module",
   "exports": {
@@ -14,6 +14,9 @@
     "@opencode/plugin": "2.6.7",
     "@types/node": "^24.0.0",
     "typescript": "^5.9.0"
+  },
+  "engines": {
+    "node": ">=22.7.0"
   },
   "license": "MIT",
   "author": "ReLLoMine",

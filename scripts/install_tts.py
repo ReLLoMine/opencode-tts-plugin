@@ -19,6 +19,7 @@ import argparse
 import json
 import os
 import platform
+import shlex
 import shutil
 import subprocess
 import sys
@@ -40,6 +41,61 @@ TORCH_CPU_INDEX = "https://download.pytorch.org/whl/cpu"
 
 def log(msg: str) -> None:
     print(f"[tts-install] {msg}", flush=True)
+
+
+def find_local_binary(root: Path, names: tuple[str, ...]) -> Path | None:
+    """Find a local binary directly under root or recursively in nested archive dirs."""
+    if not root.exists():
+        return None
+    for name in names:
+        direct = root / name
+        if direct.is_file():
+            return direct
+    for name in names:
+        matches = sorted(p for p in root.rglob(name) if p.is_file())
+        if matches:
+            return matches[0]
+    return None
+
+
+def safe_extract_zip(zip_path: Path, dest: Path) -> None:
+    """Extract a zip without path traversal/symlink escapes (zip-slip protection)."""
+    dest_resolved = dest.resolve()
+    dest_resolved.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path) as zf:
+        for info in zf.infolist():
+            name = info.filename.replace("\\", "/")
+            if name.startswith("/") or (len(name) >= 2 and name[1] == ":"):
+                raise RuntimeError(f"unsafe zip member (absolute path): {info.filename}")
+            parts = [p for p in name.split("/") if p not in ("", ".")]
+            if any(p == ".." for p in parts):
+                raise RuntimeError(f"unsafe zip member (path traversal): {info.filename}")
+            target = (dest_resolved / name).resolve()
+            if target != dest_resolved and dest_resolved not in target.parents:
+                raise RuntimeError(f"unsafe zip member (escapes destination): {info.filename}")
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == 0o120000:
+                raise RuntimeError(f"unsafe zip member (symlink): {info.filename}")
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info) as src, open(target, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+
+
+def safe_extract_tar_member(tf: tarfile.TarFile, member: tarfile.TarInfo, dest: Path, new_name: str) -> None:
+    """Extract a single regular tar member into dest with traversal checks and data filter."""
+    name = member.name.replace("\\", "/")
+    parts = [p for p in name.split("/") if p not in ("", ".")]
+    if name.startswith("/") or ".." in parts or not member.isfile():
+        raise RuntimeError(f"unsafe tar member: {member.name}")
+    member.name = new_name
+    try:
+        tf.extract(member, dest, filter="data")
+    except TypeError:
+        # Python < 3.12 (or tarfile without extraction filters): member already validated.
+        tf.extract(member, dest)
 
 
 def run(cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None, timeout: int = 900) -> subprocess.CompletedProcess:
@@ -142,7 +198,8 @@ def install_silero(paths: dict[str, Path], force: bool) -> Path:
     py = paths["silero_python"]
     ensure_venv(paths["silero_venv"], py, force)
     log("installing Silero TTS deps into .tools/tts/silero/venv (torch CPU, numpy, omegaconf)")
-    pip_install(py, ["numpy>=1.26"], extra=["--index-url", TORCH_CPU_INDEX, "torch"])
+    # torch must come from the CPU index only; numpy/omegaconf must resolve from PyPI.
+    pip_install(py, ["torch"], extra=["--index-url", TORCH_CPU_INDEX])
     pip_install(py, ["numpy>=1.26", "omegaconf"])
     script_src = Path(__file__).resolve().parent / "silero_tts.py"
     shutil.copyfile(script_src, paths["silero_script"])
@@ -192,8 +249,9 @@ def write_espeak_wrapper(paths: dict[str, Path]) -> Path:
     libdir = root / "usr/lib/x86_64-linux-gnu"
     exe = root / "usr/bin/espeak-ng"
     wrapper.write_text(
-        f'#!/bin/sh\nexport ESPEAK_DATA_PATH="{data}"\n'
-        f'export LD_LIBRARY_PATH="{libdir}${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"\nexec "{exe}" "$@"\n',
+        f"#!/bin/sh\nexport ESPEAK_DATA_PATH={shlex.quote(str(data))}\n"
+        f'export LD_LIBRARY_PATH={shlex.quote(str(libdir))}"${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"\n'
+        f'exec {shlex.quote(str(exe))} "$@"\n',
         encoding="utf-8",
     )
     wrapper.chmod(0o755)
@@ -244,10 +302,10 @@ def install_espeak_windows(paths: dict[str, Path]) -> Path:
             log(f"espeak-ng already in PATH: {exe}")
             return Path(exe)
     root: Path = paths["espeak"]
-    candidates = list(root.rglob("espeak-ng.exe")) if root.exists() else []
-    if candidates and check_cmd([str(candidates[0]), "--version"]):
-        log(f"espeak-ng local ready: {candidates[0]}")
-        return candidates[0]
+    local = find_local_binary(root, ("espeak-ng.exe",))
+    if local and check_cmd([str(local), "--version"]):
+        log(f"espeak-ng local ready: {local}")
+        return local
     log("espeak-ng fallback: downloading Windows MSI and extracting administratively")
     root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="espeak-msi-") as td:
@@ -256,11 +314,11 @@ def install_espeak_windows(paths: dict[str, Path]) -> Path:
         r = run(["msiexec", "/a", str(msi), "/qn", f"TARGETDIR={root}"], timeout=300)
         if r.returncode != 0:
             raise RuntimeError(f"msiexec administrative extract failed (code {r.returncode})")
-    candidates = sorted(root.rglob("espeak-ng.exe"))
-    if not candidates or not check_cmd([str(candidates[0]), "--version"]):
+    extracted = find_local_binary(root, ("espeak-ng.exe",))
+    if not extracted or not check_cmd([str(extracted), "--version"]):
         raise RuntimeError("espeak-ng.exe not found/working after MSI extraction")
-    log(f"espeak-ng ready: {candidates[0]}")
-    return candidates[0]
+    log(f"espeak-ng ready: {extracted}")
+    return extracted
 
 
 def has_ffmpeg_opus(ffmpeg: str) -> bool:
@@ -276,9 +334,8 @@ def install_ffmpeg(paths: dict[str, Path], force: bool) -> Path:
     if system and has_ffmpeg_opus(system):
         log(f"ffmpeg with libopus ready: {system}")
         return Path(system)
-    local_win = next((p for p in paths["ffmpeg"].rglob("ffmpeg.exe")), None) if paths["ffmpeg"].exists() else None
-    local_unix = paths["ffmpeg"] / "ffmpeg"
-    local = local_win or (local_unix if local_unix.exists() else None)
+    local_names = ("ffmpeg.exe", "ffmpeg") if sys.platform == "win32" else ("ffmpeg",)
+    local = find_local_binary(paths["ffmpeg"], local_names)
     if local and not force and has_ffmpeg_opus(str(local)):
         log(f"ffmpeg local ready: {local}")
         return local
@@ -288,9 +345,8 @@ def install_ffmpeg(paths: dict[str, Path], force: bool) -> Path:
         with tempfile.TemporaryDirectory(prefix="ffmpeg-win-") as td:
             z = Path(td) / "ffmpeg.zip"
             download(FFMPEG_WIN_ZIP, z, min_size=5_000_000)
-            with zipfile.ZipFile(z) as zf:
-                zf.extractall(paths["ffmpeg"])
-        exe = next(paths["ffmpeg"].rglob("ffmpeg.exe"), None)
+            safe_extract_zip(z, paths["ffmpeg"])
+        exe = find_local_binary(paths["ffmpeg"], ("ffmpeg.exe",))
         if not exe or not has_ffmpeg_opus(str(exe)):
             raise RuntimeError("downloaded Windows ffmpeg failed libopus check")
         log(f"ffmpeg ready: {exe}")
@@ -304,8 +360,7 @@ def install_ffmpeg(paths: dict[str, Path], force: bool) -> Path:
             with tarfile.open(tar_path, "r:xz") as tf:
                 for m in tf.getmembers():
                     if m.name.endswith("/ffmpeg") or m.name == "ffmpeg":
-                        m.name = "ffmpeg"
-                        tf.extract(m, paths["ffmpeg"])
+                        safe_extract_tar_member(tf, m, paths["ffmpeg"], "ffmpeg")
                         break
         exe = paths["ffmpeg"] / "ffmpeg"
         exe.chmod(0o755)
@@ -329,11 +384,13 @@ def verify(
     ru_script = Path(__file__).resolve().parent / "ruaccent_text.py"
     espeak = paths["espeak_wrapper"] if paths["espeak_wrapper"].exists() else None
     if not espeak:
+        espeak = find_local_binary(paths["espeak"], ("espeak-ng.exe", "espeak-ng"))
+    if not espeak:
         espeak_path = shutil.which("espeak-ng") or shutil.which("espeak")
         espeak = Path(espeak_path) if espeak_path else None
     ffmpeg_path = shutil.which("ffmpeg")
-    local_ff = paths["ffmpeg"] / "ffmpeg"
-    ffmpeg = Path(ffmpeg_path) if ffmpeg_path else (local_ff if local_ff.exists() else None)
+    local_ff = find_local_binary(paths["ffmpeg"], ("ffmpeg.exe", "ffmpeg"))
+    ffmpeg = Path(ffmpeg_path) if ffmpeg_path else local_ff
 
     if "silero" in modes:
         if not silero_py or not paths["silero_script"].exists():
@@ -423,11 +480,13 @@ def main() -> int:
 
         espeak_path = paths["espeak_wrapper"] if paths["espeak_wrapper"].exists() else None
         if not espeak_path:
+            espeak_path = find_local_binary(paths["espeak"], ("espeak-ng.exe", "espeak-ng"))
+        if not espeak_path:
             cand = shutil.which("espeak-ng") or shutil.which("espeak")
             espeak_path = Path(cand) if cand else None
         ffmpeg_path = shutil.which("ffmpeg")
-        local_ff = paths["ffmpeg"] / "ffmpeg"
-        if not ffmpeg_path and local_ff.exists():
+        local_ff = find_local_binary(paths["ffmpeg"], ("ffmpeg.exe", "ffmpeg"))
+        if not ffmpeg_path and local_ff:
             ffmpeg_path = str(local_ff)
         payload = {
             "version": VERSION,
