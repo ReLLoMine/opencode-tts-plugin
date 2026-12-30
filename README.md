@@ -1,10 +1,11 @@
 # opencode-tts-plugin
 
 OpenCode V2 plugin for **local Russian text-to-speech**: **Silero TTS v4_ru (CPU)** with
-**ruaccent** stress/ё preprocessing and native **Silero SSML** support. Text or SSML →
-WAV → ffmpeg (character/intonation + libopus) → **ogg/opus**; the tool returns the path to
-the generated `.ogg`. Independent from Telegram. If Silero is unavailable the plugin returns
-a clear error — there is no fallback engine.
+**ruaccent** stress/ё preprocessing, native **Silero SSML** support and a separate **meme mode**
+(мемные SSML-пресеты + lo-fi 8 kHz overload). Text or SSML → WAV → ffmpeg
+(character/intonation + libopus) → **ogg/opus**; the tool returns the path to the generated
+`.ogg`. Independent from Telegram. If Silero is unavailable the plugin returns a clear error —
+there is no fallback engine.
 
 ## Tool
 
@@ -14,7 +15,7 @@ a clear error — there is no fallback engine.
 {
   "text": "Привет! Как дела? Сегодня отличный день.",
   "engine": "auto",              // auto | silero (only Silero is supported)
-  "voice": "aidar",              // aidar | baya | kseniya | eugene | random
+  "voice": "aidar",              // aidar | baya | kseniya | xenia | eugene | random
   "stress": "auto",              // auto | on | off — ruaccent stress marks '+' and ё (alias: ruaccent)
   "character": "cheerful",       // neutral|cheerful|happy|calm|serious|strict|storyteller|narrator
                                  // + Russian aliases весёлый/радостный/спокойный/строгий/рассказчик
@@ -23,7 +24,8 @@ a clear error — there is no fallback engine.
   "formant": "preserved",        // preserved | shifted (rubberband)
   "resonance": 0,                // EQ at 300 Hz dB -12..12
   "volume": 1.0,                 // 0.1-3 (ffmpeg volume filter)
-  "ssml": false                  // native Silero SSML (auto-detected when text starts with <speak>)
+  "ssml": false,                 // native Silero SSML (auto-detected when text starts with <speak>)
+  "meme": false                  // separate meme mode: true (demon) or demon|hysteria|glitch|phone (+ ru aliases)
 }
 ```
 
@@ -71,6 +73,46 @@ Example (with `stress: auto` ruaccent accents the text node → `Я запрещ
 
 Default output: `<project>/.tools/tts/out/tts_*.ogg` (relative `outDir` resolves against the
 project); temp WAV/TXT are removed. Dependencies live in `<project>/.tools/tts/`.
+
+### Meme mode (мемные пресеты)
+
+Separate from normal settings (`character`/`rate`/`pitch`/`stress`/`ssml`/`ruaccent` keep working
+exactly as before when meme mode is off). Enable per call with `meme` (boolean or preset name) or
+globally via plugin options `memeMode` / `memePreset` (also env `TTS_MEME` / `TTS_MEME_PRESET`):
+
+```jsonc
+{ "text": "Я запрещаю вам ср+ать.", "meme": "demon" }
+{ "text": "ТЕКСТ КАПСОМ иииии!", "meme": "истерика", "voice": "baya" }
+{ "text": "Привет<break time=\"150ms\"/> мир", "meme": "телефон" }
+{ "text": "Первое. Второе! Третье?", "meme": "слом интонации" }
+```
+
+| Preset | Aliases | What it does |
+|---|---|---|
+| `demon` | `демон`, `батя` | `<speak><prosody pitch="x-low" rate="slow">ТЕКСТ</prosody></speak>` |
+| `hysteria` | `истерика`, `тараторка` | `<speak><prosody pitch="x-high" rate="x-fast">ТЕКСТ</prosody></speak>` |
+| `glitch` | `слом интонации` | splits text into 3 parts: normal → `<prosody pitch="x-low" rate="x-slow">…</prosody>` → `<break time="400ms"/>` → `<prosody pitch="x-high" rate="x-fast">…</prosody>` (3 sentence parts when ≥3 sentences, otherwise word/tag-safe thirds) |
+| `phone` | `шакал`, `телефон`, `трубка` | wraps text in `<speak>…</speak>` and applies the lo-fi meme output chain |
+
+- `meme: true` without a name uses `demon` (or the configured `memePreset`/`TTS_MEME_PRESET`);
+  `meme: false` disables a globally configured meme mode for that call. Russian aliases work in
+  `meme`, `memePreset`, `memeMode`, `TTS_MEME_PRESET` and also as `character`/`persona` aliases
+  (`character: "демон"`).
+- Text is preserved as-is (no escaping): letter repeats, translit, author's wrong `+` marks and
+  inline `<break time="150ms"/>` tags stay inside the generated `<speak>…</speak>`; if input is
+  already `<speak>…</speak>`, only its inner text is wrapped (no double `<speak>`). Nested tags
+  (e.g. `<prosody>`, `<break>`) are not broken.
+- **Stress default:** meme presets use `stress: off` by default so author's `+` marks are not
+  overwritten by ruaccent. Explicit `stress: "on"` (or `true`) still runs ruaccent on SSML text
+  nodes; `stress: "off"` never runs it.
+- **Meme audio chain (all meme presets):** Silero is called with `--sample-rate 8000` (8 kHz mono
+  WAV), ffmpeg adds `volume=18dB` overload with hard clipping (`aformat=sample_fmts=s16`), and the
+  output is Ogg/Opus at **12 kbps** (`-b:a 12k`, `-ar 8000`, mono) instead of the normal
+  48 kHz / 32 kbps. Normal (non-meme) requests stay 48 kHz / 32 kbps with no overload.
+  Note: ffprobe/Opus decoders always report a 48 kHz **decode** rate for Opus (Opus spec); the
+  8 kHz input rate is stored in `OpusHead` (bytes at offset 12) and the encoder gets the 8 kHz
+  Silero WAV with `-ar 8000`; actual average bitrate is confirmed by
+  `ffprobe -show_entries format=bit_rate`.
 
 ### Russian stress and ё (ruaccent)
 
@@ -189,7 +231,10 @@ All other paths default to `.tools/tts/...` (via `tts_paths.json`/auto-detection
 | `toolsDir` | `.tools` | project tools root; TTS files live in `<toolsDir>/tts` |
 | `engine` | `auto` | `auto` / `silero` (both use Silero v4_ru; no other engine) |
 | `voice` | `aidar` | Silero voice `aidar`/`baya`/`kseniya`/`eugene`/`random` (input `voice` > options `voice` > `sileroVoice` > `TTS_VOICE` > `TTS_SILERO_VOICE`) |
-| `stress` / `ruaccent` | `auto` | ruaccent stress/ё pass: `auto`, `on`, `off` (for SSML applied to text nodes only) |
+| `stress` / `ruaccent` | `auto` | ruaccent stress/ё pass: `auto`, `on`, `off` (for SSML applied to text nodes only; meme presets default to `off`) |
+| `meme` | `false` | Meme mode per call: `true` (default `demon`) or preset/alias `demon`/`демон`/`батя`, `hysteria`/`истерика`/`тараторка`, `glitch`/`слом интонации`, `phone`/`шакал`/`телефон`; `false` disables configured meme mode |
+| `memePreset` | — | Global meme preset (`demon`/`hysteria`/`glitch`/`phone` + aliases); enables meme mode when set |
+| `memeMode` | — | Global meme toggle: `true` (uses `memePreset` or `demon`), preset/alias string, or `false` |
 | `character` / `persona` | `neutral` | preset name/alias |
 | `rate`/`speed`, `pitch`, `formant`, `resonance`, `volume`, `ssml` | see tool | tool defaults |
 | `sileroPython` | `.tools/tts/silero/venv/bin/python` (`Scripts/python.exe` on Windows) | Silero venv interpreter |
@@ -205,7 +250,8 @@ All other paths default to `.tools/tts/...` (via `tts_paths.json`/auto-detection
 
 Environment fallbacks (`input > plugin options > env > tts_paths.json > defaults`):
 `TTS_TOOLS_DIR`, `TTS_OUT_DIR`, `TTS_ENGINE`, `TTS_VOICE`, `TTS_CHARACTER`, `TTS_FORMANT`,
-`TTS_VOLUME`, `TTS_SSML`, `TTS_STRESS` (alias `TTS_RUACCENT`), `TTS_SILERO_PYTHON`,
+`TTS_VOLUME`, `TTS_SSML`, `TTS_STRESS` (alias `TTS_RUACCENT`), `TTS_MEME`, `TTS_MEME_PRESET`,
+`TTS_SILERO_PYTHON`,
 `TTS_SILERO_SCRIPT`, `TTS_SILERO_MODEL`, `TTS_SILERO_VOICE`, `TTS_SILERO_CACHE`,
 `TTS_RUACCENT_PYTHON`, `TTS_RUACCENT_SCRIPT`, `TTS_RUACCENT_CACHE`, `TTS_FFMPEG_BIN`.
 Legacy aliases `TG_AGENT_SILERO_PYTHON`, `TG_AGENT_SILERO_VOICE`, `TG_AGENT_RUACCENT_PYTHON`,
@@ -238,6 +284,9 @@ Legacy aliases `TG_AGENT_SILERO_PYTHON`, `TG_AGENT_SILERO_VOICE`, `TG_AGENT_RUAC
 4. ffmpeg: pitch `rubberband=pitch=<2^(st/12)>:formant=preserved|shifted` (fallback
    `aresample/asetrate/atempo`), volume `volume=<factor>`, rate via `atempo`,
    `equalizer=f=300` for resonance, then `-c:a libopus -b:a 32k -ar 48000 -ac 1`.
+   For meme presets the text is first wrapped into the preset SSML, Silero uses
+   `--sample-rate 8000 --ssml`, and ffmpeg appends `volume=18dB,aformat=sample_fmts=s16` with
+   `-b:a 12k -ar 8000 -ac 1`.
 5. Always remove temp WAV/TXT in `finally` (and failed `.ogg`); return the `.ogg` path +
    engine/voice/stress/knobs/bytes. Child processes are killed on timeout/abort and the promise
    settles only after the process closes; stdin EPIPE is ignored.
@@ -245,7 +294,7 @@ Legacy aliases `TG_AGENT_SILERO_PYTHON`, `TG_AGENT_SILERO_VOICE`, `TG_AGENT_RUAC
 ## Repository layout
 
 ```
-src/core.ts             settings, Silero synthesis, ruaccent stress, SSML, ffmpeg filters
+src/core.ts             settings, Silero synthesis, ruaccent stress, SSML, meme presets, ffmpeg filters
 src/index.ts           OpenCode plugin: tts_synthesize tool
 scripts/silero_tts.py  Silero v4_ru wrapper (CPU, local cache, --ssml)
 scripts/ruaccent_text.py ruaccent helper ('+' stress marks + ё)
@@ -257,5 +306,5 @@ examples/opencode.jsonc
 ```
 
 Notes: Silero v4_ru on CPU is noticeably slower than GPU; a short phrase takes ~1–3 s on
-this machine. Typical Silero voices: `aidar` (male), `baya`/`kseniya` (female), `eugene`
+this machine. Typical Silero voices: `aidar` (male), `baya`/`kseniya`/`xenia` (female), `eugene`
 (male), `random`. `T-One` (T-Bank) is an ASR project, not TTS, and is not part of this plugin.

@@ -24,14 +24,19 @@ export default Plugin.define({
           "Engine: Silero v4_ru (CPU) with ruaccent stress/ё preprocessing (stress/ruaccent auto|on|off); no fallback — " +
           "if Silero is unavailable a clear error is returned. Silero receives '+' stress marks directly; character/intonation " +
           "via ffmpeg (rubberband pitch/formant, atempo rate, volume gain, EQ resonance, libopus 32k). " +
-          "Options: engine (auto|silero), voice (Silero aidar/baya/kseniya/eugene/random), " +
+          "Options: engine (auto|silero), voice (Silero aidar/baya/kseniya/xenia/eugene/random), " +
           "character/persona preset (neutral|cheerful|happy|calm|serious|strict|storyteller|narrator + Russian aliases; " +
           "explicit options override preset), rate/speed 0.25-4, pitch semitones -24..24, formant preserved|shifted, resonance " +
           "dB -12..12, volume 0.1-3 (ffmpeg volume filter), ssml (native Silero SSML via apply_tts(ssml_text=...): " +
           "<speak>, <prosody rate/pitch>, <break> etc.; auto-detected for <speak> prefix; ruaccent is applied to non-empty text nodes only (tags/attributes untouched) and '+' marks pass unchanged). " +
+          "Meme mode (separate from normal settings): meme=true (default demon) or preset name/alias: " +
+          "demon (демон/батя: pitch x-low, rate slow), hysteria (истерика/тараторка: pitch x-high, rate x-fast), " +
+          "glitch (слом интонации: normal -> low-slow -> 400ms break -> high-fast), phone (шакал/телефон: SSML + 8kHz/" +
+          "12k opus/+18dB clipping). Meme presets default stress=off (author '+' marks survive; explicit stress:on still works) " +
+          "and use 8 kHz mono low-bitrate overload; normal settings (character/rate/pitch/stress/SSML/ruaccent) are unchanged. " +
           "Configured by plugin options (outDir/toolsDir/sileroPython/sileroScript/sileroModel/sileroVoice/sileroCacheDir/" +
-          "ruaccentPython/ruaccentScript/ruaccentCache/ffmpegBin/timeoutMs) or env TTS_* " +
-          "(TTS_SILERO_*, TTS_RUACCENT_*, TTS_FFMPEG_BIN, TTS_STRESS, TTS_VOICE, TTS_SSML, ...). " +
+          "ruaccentPython/ruaccentScript/ruaccentCache/ffmpegBin/timeoutMs/meme/memePreset/memeMode) or env TTS_* " +
+          "(TTS_SILERO_*, TTS_RUACCENT_*, TTS_FFMPEG_BIN, TTS_STRESS, TTS_VOICE, TTS_SSML, TTS_MEME, TTS_MEME_PRESET, ...). " +
           "Install dependencies with scripts/install_tts.py (.tools/tts).",
         input: {
           type: "object",
@@ -44,7 +49,7 @@ export default Plugin.define({
             },
             voice: {
               type: "string",
-              description: "Silero voice aidar/baya/kseniya/eugene/random",
+              description: "Silero voice aidar/baya/kseniya/xenia/eugene/random",
             },
             character: {
               type: "string",
@@ -61,6 +66,11 @@ export default Plugin.define({
               type: "boolean",
               description:
                 "Interpret text as SSML via Silero apply_tts(ssml_text=...): <speak>, <prosody rate/pitch>, <break> etc. Auto-detected for <speak> prefix; ruaccent is applied to non-empty text nodes only (tags/attributes untouched; stress off leaves text unchanged; existing '+' marks pass through)",
+            },
+            meme: {
+              anyOf: [{ type: "boolean" }, { type: "string" }],
+              description:
+                "Meme mode preset: true (default demon) or demon/демон/батя, hysteria/истерика/тараторка, glitch/слом интонации, phone/шакал/телефон; false disables configured meme mode. Stress defaults to off in meme presets; audio is 8 kHz mono opus 12k with +18 dB clipping overload",
             },
             stress: {
               type: "string",
@@ -84,6 +94,7 @@ export default Plugin.define({
           const lines = [
             `ogg: ${res.path}`,
             `engine: ${res.engine}:${res.voice}`,
+            ...(res.meme ? [`meme: ${res.meme}`] : []),
             `stress: ${res.stress}`,
             ...(res.knobs.length ? [`knobs: ${res.knobs.join(", ")}`] : []),
             `bytes: ${res.bytes}`,

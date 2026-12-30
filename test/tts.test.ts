@@ -6,6 +6,9 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import {
   DEFAULT_SILERO_MODEL,
+  MEME_GAIN_DB,
+  MEME_OPUS_BITRATE,
+  MEME_SAMPLE_RATE,
   DEFAULT_SILERO_VOICE,
   DEFAULT_TIMEOUT_MS,
   PLUGIN_VERSION,
@@ -17,11 +20,16 @@ import {
   discoverLocalBinary,
   findFileRecursive,
   loadInstalledPaths,
+  memePresetFromAlias,
+  parseMemePreset,
+  resolveMemePreset,
   resolveProjectPath,
   resolveTtsSettings,
   spawnCapture,
+  splitGlitchText,
   splitSsmlTokens,
   synthesizeSpeech,
+  wrapMemeText,
 } from "../src/core.ts";
 
 const NODE = process.execPath;
@@ -786,4 +794,276 @@ test("version and Node engine requirements are synced across repo", () => {
   assert.doesNotMatch(example, /espeak/i);
   const pkgDesc = String(pkg.description ?? "");
   assert.doesNotMatch(pkgDesc, /espeak/i);
+});
+
+test("tts core: meme presets aliases, resolution, SSML wrapping, glitch splitting and defaults", () => {
+  const dir = mkdtempSync(join(tmpdir(), "tts-meme-core-"));
+  try {
+    // aliases
+    assert.equal(parseMemePreset("demon"), "demon");
+    assert.equal(parseMemePreset("демон"), "demon");
+    assert.equal(parseMemePreset("БАТЯ"), "demon");
+    assert.equal(parseMemePreset("истерика"), "hysteria");
+    assert.equal(parseMemePreset("тараторка"), "hysteria");
+    assert.equal(parseMemePreset("слом интонации"), "glitch");
+    assert.equal(parseMemePreset("шакал"), "phone");
+    assert.equal(parseMemePreset("телефон"), "phone");
+    assert.equal(memePresetFromAlias("nope"), undefined);
+    assert.throws(() => parseMemePreset("nope"), /Unknown meme preset "nope".*demon.*hysteria.*glitch.*phone/);
+
+    // resolution precedence: meme > memeMode/memePreset > env > character alias
+    assert.equal(resolveMemePreset({}, {}, {}), undefined);
+    assert.equal(resolveMemePreset({ meme: true }, {}, {}), "demon");
+    assert.equal(resolveMemePreset({ meme: "истерика" }, {}, {}), "hysteria");
+    assert.equal(resolveMemePreset({ meme: true }, { memePreset: "phone" }, {}), "phone");
+    assert.equal(resolveMemePreset({}, { memePreset: "glitch" }, {}), "glitch");
+    assert.equal(resolveMemePreset({}, { memeMode: true, memePreset: "hysteria" }, {}), "hysteria");
+    assert.equal(resolveMemePreset({}, { memeMode: "шакал" }, {}), "phone");
+    assert.equal(resolveMemePreset({}, { memeMode: false, memePreset: "phone" }, {}), undefined);
+    assert.equal(resolveMemePreset({ meme: false }, { memeMode: true, memePreset: "phone" }, {}), undefined);
+    assert.equal(resolveMemePreset({}, {}, { TTS_MEME: "1" }), "demon");
+    assert.equal(resolveMemePreset({}, {}, { TTS_MEME: "1", TTS_MEME_PRESET: "тараторка" }), "hysteria");
+    assert.equal(resolveMemePreset({}, {}, { TTS_MEME: "телефон" }), "phone");
+    assert.equal(resolveMemePreset({}, {}, { TTS_MEME: "off", TTS_MEME_PRESET: "demon" }), undefined);
+    assert.equal(resolveMemePreset({}, {}, {}, "батя"), "demon");
+    assert.equal(resolveMemePreset({ meme: "glitch" }, {}, {}, "демон"), "glitch");
+
+    // wrapping / splitting: tags, attributes, '+' and <break> stay intact
+    const owner = "Я запрещаю вам ср+ать.";
+    assert.equal(
+      wrapMemeText(owner, "demon"),
+      '<speak><prosody pitch="x-low" rate="slow">Я запрещаю вам ср+ать.</prosody></speak>',
+    );
+    assert.equal(
+      wrapMemeText(owner, "hysteria"),
+      '<speak><prosody pitch="x-high" rate="x-fast">Я запрещаю вам ср+ать.</prosody></speak>',
+    );
+    assert.equal(wrapMemeText(owner, "phone"), "<speak>Я запрещаю вам ср+ать.</speak>");
+    assert.deepEqual(splitGlitchText(owner), ["Я", "запрещаю", "вам ср+ать."]);
+    const glitch = wrapMemeText(owner, "glitch");
+    assert.equal(
+      glitch,
+      '<speak>Я <prosody pitch="x-low" rate="x-slow">запрещаю</prosody>' +
+        '<break time="400ms"/><prosody pitch="x-high" rate="x-fast">вам ср+ать.</prosody></speak>',
+    );
+    assert.ok(glitch.includes('<break time="400ms"/>'));
+    const withBreak = wrapMemeText('Привет<break time="150ms"/> мир', "demon");
+    assert.equal(
+      withBreak,
+      '<speak><prosody pitch="x-low" rate="slow">Привет<break time="150ms"/> мир</prosody></speak>',
+    );
+    // existing <speak> is not nested twice
+    assert.equal(
+      wrapMemeText('<speak version="1.1">Я<break time="150ms"/> тут</speak>', "hysteria"),
+      '<speak><prosody pitch="x-high" rate="x-fast">Я<break time="150ms"/> тут</prosody></speak>',
+    );
+    assert.deepEqual(
+      splitGlitchText("Первое предложение. Второе предложение! Третье предложение?"),
+      ["Первое предложение.", "Второе предложение!", "Третье предложение?"],
+    );
+
+    // settings: meme defaults stress off, 8 kHz/12k/overload; explicit stress:on still allowed
+    const demon = resolveTtsSettings({ text: owner, meme: "demon" }, {}, dir, {});
+    assert.equal(demon.memePreset, "demon");
+    assert.equal(demon.ssml, true);
+    assert.equal(demon.stressMode, "off");
+    assert.equal(demon.sampleRate, MEME_SAMPLE_RATE);
+    assert.equal(demon.sampleRate, 8000);
+    assert.equal(demon.opusBitrate, MEME_OPUS_BITRATE);
+    assert.equal(demon.opusBitrate, "12k");
+    assert.equal(demon.memeGainDb, MEME_GAIN_DB);
+    assert.equal(demon.memeGainDb, 18);
+    assert.equal(demon.text, '<speak><prosody pitch="x-low" rate="slow">Я запрещаю вам ср+ать.</prosody></speak>');
+    const sArgs = buildSileroArgs(demon, "/t", "/w");
+    assert.ok(sArgs.includes("--ssml"));
+    assert.equal(sArgs[sArgs.indexOf("--sample-rate") + 1], "8000");
+    const mFilters = buildFfmpegFilters(demon, true);
+    assert.match(mFilters, /volume=18dB/);
+    assert.match(mFilters, /aformat=sample_fmts=s16/);
+    assert.equal(resolveTtsSettings({ text: owner, meme: "demon", stress: "on" }, {}, dir, {}).stressMode, "on");
+    assert.equal(resolveTtsSettings({ text: owner, meme: "demon", stress: "auto" }, {}, dir, {}).stressMode, "off");
+    assert.equal(resolveTtsSettings({ text: owner, meme: "demon", stress: "off" }, {}, dir, {}).stressMode, "off");
+    assert.equal(resolveTtsSettings({ text: owner, meme: "demon", voice: "xenia" }, {}, dir, {}).sileroVoice, "xenia");
+
+    // options/env enable meme mode separately from normal settings
+    const viaOpt = resolveTtsSettings({ text: owner }, { memePreset: "hysteria" }, dir, {});
+    assert.equal(viaOpt.memePreset, "hysteria");
+    assert.ok(viaOpt.text.includes('pitch="x-high"'));
+    const viaEnv = resolveTtsSettings({ text: owner }, {}, dir, { TTS_MEME: "1", TTS_MEME_PRESET: "phone" });
+    assert.equal(viaEnv.memePreset, "phone");
+    assert.equal(viaEnv.text, `<speak>${owner}</speak>`);
+    // input meme:false disables configured meme mode
+    const disabled = resolveTtsSettings({ text: owner, meme: false }, { memePreset: "phone" }, dir, {});
+    assert.equal(disabled.memePreset, undefined);
+    // character meme alias works as a meme shortcut
+    const viaChar = resolveTtsSettings({ text: owner, character: "демон" }, {}, dir, {});
+    assert.equal(viaChar.memePreset, "demon");
+    assert.equal(viaChar.characterName, undefined);
+
+    // normal (non-meme) settings remain unchanged: 48 kHz / 32k, ruaccent auto, no overload
+    const normal = resolveTtsSettings({ text: owner }, {}, dir, {});
+    assert.equal(normal.memePreset, undefined);
+    assert.equal(normal.ssml, false);
+    assert.equal(normal.stressMode, "auto");
+    assert.equal(normal.sampleRate, 48000);
+    assert.equal(normal.opusBitrate, "32k");
+    assert.equal(normal.memeGainDb, undefined);
+    assert.equal(normal.text, owner);
+    assert.equal(buildSileroArgs(normal, "/t", "/w").includes("--ssml"), false);
+    assert.doesNotMatch(buildFfmpegFilters(normal, true), /volume=18dB|aformat=/);
+    assert.throws(() => resolveTtsSettings({ text: owner, meme: "nope" }, {}, dir, {}), /Unknown meme preset/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("synthesizeSpeech: meme presets use Silero SSML, stress off by default, ruaccent only when explicitly on", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tts-meme-synth-"));
+  try {
+    const bin = join(dir, ".tools", "tts", "bin");
+    const fakeRuaccent = makeFakeBin(
+      bin,
+      "fake-ruaccent-python",
+      `const fs = require("fs");
+let input = ""; process.stdin.on("data", d => input += d); process.stdin.on("end", () => {
+  if (process.env.FAKE_RU_LOG) fs.appendFileSync(process.env.FAKE_RU_LOG, JSON.stringify(input) + "\\n");
+  process.stdout.write(input.replace("запрещаю", "запрещ+аю").replace("ср+ать", "ср+ать"));
+});`,
+    );
+    const fakeRuScript = join(bin, "ruaccent.py");
+    writeFileSync(fakeRuScript, "# fake\n");
+    const fakeSilero = makeFakeBin(bin, "fake-silero", FAKE_SILERO_BODY);
+    const dummySileroScript = join(bin, "silero_tts.py");
+    writeFileSync(dummySileroScript, "# fake\n");
+    const fakeFfmpeg = makeFakeBin(bin, "fake-ffmpeg", FAKE_FFMPEG_BODY);
+    const ruLog = join(dir, "ru.log");
+    const sileroTxt = join(dir, "silero.txt");
+    const sileroArgsLog = join(dir, "silero_args.json");
+    const ffLog = join(dir, "ffmpeg_args.json");
+    process.env.FAKE_RU_LOG = ruLog;
+    process.env.FAKE_SILERO_TXT = sileroTxt;
+    process.env.FAKE_SILERO_ARGS = sileroArgsLog;
+    process.env.FAKE_FFMPEG_LOG = ffLog;
+    const opts = {
+      outDir: ".tools/tts/out",
+      sileroPython: fakeSilero,
+      sileroScript: dummySileroScript,
+      ruaccentPython: fakeRuaccent,
+      ruaccentScript: fakeRuScript,
+      ruaccentCache: join(dir, "ru-cache"),
+      ffmpegBin: fakeFfmpeg,
+    };
+    const owner = "Я запрещаю вам ср+ать.";
+
+    const demon = await synthesizeSpeech({ text: owner, meme: "demon" }, opts, dir, {});
+    assert.equal(demon.engine, "silero");
+    assert.equal(demon.meme, "demon");
+    assert.equal(demon.stress, "off");
+    assert.ok(demon.knobs.includes("meme=demon"));
+    assert.ok(demon.knobs.includes("ssml"));
+    assert.equal(existsSync(ruLog), false, "meme defaults must not run ruaccent");
+    assert.equal(
+      readFileSync(sileroTxt, "utf8"),
+      '<speak><prosody pitch="x-low" rate="slow">Я запрещаю вам ср+ать.</prosody></speak>',
+    );
+    const sArgs = JSON.parse(readFileSync(sileroArgsLog, "utf8")) as string[];
+    assert.ok(sArgs.includes("--ssml"));
+    assert.equal(sArgs[sArgs.indexOf("--sample-rate") + 1], "8000");
+    const ffArgs = JSON.parse(readFileSync(ffLog, "utf8")) as string[];
+    assert.equal(ffArgs[ffArgs.indexOf("-b:a") + 1], "12k");
+    assert.equal(ffArgs[ffArgs.indexOf("-ar") + 1], "8000");
+    const af = ffArgs[ffArgs.indexOf("-af") + 1];
+    assert.match(af, /volume=18dB/);
+    assert.match(af, /aformat=sample_fmts=s16/);
+
+    // explicit stress:on in meme mode runs ruaccent on the SSML text nodes
+    const stressed = await synthesizeSpeech({ text: owner, meme: "hysteria", stress: "on" }, opts, dir, {});
+    assert.equal(stressed.stress, "ruaccent");
+    assert.ok(stressed.knobs.includes("stress=ruaccent"));
+    assert.ok(existsSync(ruLog));
+    assert.equal(
+      readFileSync(sileroTxt, "utf8"),
+      '<speak><prosody pitch="x-high" rate="x-fast">Я запрещ+аю вам ср+ать.</prosody></speak>',
+    );
+
+    // glitch and phone presets (stress auto -> off)
+    rmSync(ruLog, { force: true });
+    const glitch = await synthesizeSpeech({ text: owner, meme: "слом интонации" }, opts, dir, {});
+    assert.equal(glitch.meme, "glitch");
+    assert.equal(glitch.stress, "off");
+    assert.equal(existsSync(ruLog), false);
+    assert.match(readFileSync(sileroTxt, "utf8"), /<break time="400ms"\/>/);
+    assert.match(readFileSync(sileroTxt, "utf8"), /pitch="x-low" rate="x-slow"/);
+    assert.match(readFileSync(sileroTxt, "utf8"), /pitch="x-high" rate="x-fast"/);
+    const phone = await synthesizeSpeech({ text: owner, meme: "телефон" }, opts, dir, {});
+    assert.equal(phone.meme, "phone");
+    assert.equal(readFileSync(sileroTxt, "utf8"), `<speak>${owner}</speak>`);
+    assert.equal(phone.stress, "off");
+  } finally {
+    delete process.env.FAKE_RU_LOG;
+    delete process.env.FAKE_SILERO_TXT;
+    delete process.env.FAKE_SILERO_ARGS;
+    delete process.env.FAKE_FFMPEG_LOG;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("synthesizeSpeech: real ffmpeg meme output is 8 kHz opus low bitrate; normal stays 48 kHz/32k", async (t) => {
+  const ffmpeg = findFfmpegWithOpus();
+  if (!ffmpeg) {
+    t.skip("ffmpeg with libopus not found");
+    return;
+  }
+  const ffprobePath = spawnSync("ffprobe", ["-version"], { stdio: "ignore" }).status === 0 ? "ffprobe" : undefined;
+  if (!ffprobePath) {
+    t.skip("ffprobe not found");
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), "tts-meme-ffprobe-"));
+  try {
+    const bin = join(dir, ".tools", "tts", "bin");
+    const fakeSilero = makeFakeBin(bin, "fake-silero", FAKE_SILERO_BODY);
+    const dummySileroScript = join(bin, "silero_tts.py");
+    writeFileSync(dummySileroScript, "# fake\n");
+    const opts = {
+      outDir: ".tools/tts/out",
+      sileroPython: fakeSilero,
+      sileroScript: dummySileroScript,
+      ffmpegBin: ffmpeg,
+    };
+    const probe = (file: string) => {
+      const r = spawnSync(
+        ffprobePath,
+        ["-v", "error", "-show_entries", "stream=codec_name,sample_rate,channels", "-show_entries", "format=format_name,bit_rate", "-of", "json", file],
+        { encoding: "utf8" },
+      );
+      assert.equal(r.status, 0, r.stderr);
+      return JSON.parse(r.stdout);
+    };
+    const normal = await synthesizeSpeech({ text: "Проверка", stress: "off" }, opts, dir, {});
+    const np = probe(normal.path);
+    assert.equal(np.streams[0].codec_name, "opus");
+    assert.equal(Number(np.streams[0].sample_rate), 48000);
+    assert.equal(Number(np.streams[0].channels), 1);
+    assert.ok(Number(np.format.bit_rate) > 0, `normal bitrate=${np.format.bit_rate}`);
+
+    for (const preset of ["demon", "hysteria", "glitch", "phone"] as const) {
+      const res = await synthesizeSpeech({ text: "Я запрещаю вам ср+ать.", meme: preset, stress: "off" }, opts, dir, {});
+      assert.equal(res.meme, preset);
+      const p = probe(res.path);
+      assert.equal(p.streams[0].codec_name, "opus");
+      // Opus decoders always report 48 kHz per the Opus spec; the 8 kHz input rate is stored in OpusHead.
+      assert.equal(Number(p.streams[0].sample_rate), 48000);
+      assert.equal(Number(p.streams[0].channels), 1);
+      assert.match(p.format.format_name, /ogg/);
+      const raw = readFileSync(res.path);
+      const head = raw.indexOf(Buffer.from("OpusHead"));
+      assert.ok(head > 0, "OpusHead must exist");
+      assert.equal(raw.readUInt32LE(head + 12), 8000, `${preset} OpusHead input sample rate must be 8000`);
+      const br = Number(p.format.bit_rate);
+      assert.ok(br > 0 && br <= 16000, `${preset} bitrate=${br} should be low (opus 12k)`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

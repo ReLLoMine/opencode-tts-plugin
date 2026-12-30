@@ -8,6 +8,57 @@ export const PLUGIN_VERSION = "0.2.0";
 export const DEFAULT_SILERO_MODEL = "v4_ru";
 export const DEFAULT_SILERO_VOICE = "aidar";
 export const DEFAULT_TIMEOUT_MS = 120_000;
+export const MEME_SAMPLE_RATE = 8000;
+export const MEME_OPUS_BITRATE = "12k";
+export const MEME_GAIN_DB = 18;
+
+export type MemePresetName = "demon" | "hysteria" | "glitch" | "phone";
+
+export const MEME_PRESET_ALIASES: Record<string, MemePresetName> = {
+  demon: "demon",
+  "демон": "demon",
+  батя: "demon",
+  batya: "demon",
+  hysteria: "hysteria",
+  истерика: "hysteria",
+  тараторка: "hysteria",
+  taratorka: "hysteria",
+  hysteric: "hysteria",
+  glitch: "glitch",
+  слом: "glitch",
+  "слом интонации": "glitch",
+  "слом-интонации": "glitch",
+  "интонационный слом": "glitch",
+  phone: "phone",
+  шакал: "phone",
+  телефон: "phone",
+  shakal: "phone",
+  telefon: "phone",
+  трубка: "phone",
+};
+
+function normalizeMemeAlias(raw: string): string {
+  return raw.trim().toLowerCase().replace(/ё/g, "е").replace(/[_]+/g, " ").replace(/\s+/g, " ");
+}
+
+/** Recognize a meme preset name/alias (returns undefined for unknown values). */
+export function memePresetFromAlias(raw: unknown): MemePresetName | undefined {
+  if (typeof raw !== "string") return undefined;
+  const key = normalizeMemeAlias(raw);
+  if (!key) return undefined;
+  return MEME_PRESET_ALIASES[key];
+}
+
+export function parseMemePreset(raw: unknown): MemePresetName {
+  const preset = memePresetFromAlias(raw);
+  if (!preset) {
+    throw new Error(
+      `Unknown meme preset "${String(raw)}". Available: demon (демон/батя), hysteria (истерика/тараторка), ` +
+        "glitch (слом интонации), phone (шакал/телефон)",
+    );
+  }
+  return preset;
+}
 
 export type TtsFormantMode = "preserved" | "shifted";
 
@@ -49,7 +100,7 @@ export interface TtsRequest {
   text?: string;
   /** auto (default: Silero) | silero */
   engine?: string;
-  /** Silero voice aidar/baya/kseniya/eugene/random. */
+  /** Silero voice aidar/baya/kseniya/xenia/eugene/random. */
   voice?: string;
   character?: string;
   persona?: string;
@@ -61,6 +112,8 @@ export interface TtsRequest {
   volume?: number;
   /** Treat text as Silero SSML (prosody/break etc.); ruaccent is applied to text nodes only. */
   ssml?: boolean;
+  /** Meme mode: true (default preset demon) or preset name/alias: demon|hysteria|glitch|phone; false disables. */
+  meme?: string | boolean;
   /** Run text through ruaccent before synthesis: auto (default if installed), on, off. */
   stress?: string | boolean;
   /** Alias for stress. */
@@ -70,6 +123,10 @@ export interface TtsRequest {
 export interface TtsPluginOptions extends TtsRequest {
   outDir?: string;
   toolsDir?: string;
+  /** Meme mode default preset/name (or boolean like meme). */
+  memePreset?: string | boolean;
+  /** Meme mode toggle/alias for memePreset. */
+  memeMode?: string | boolean;
   ffmpegBin?: string;
   timeoutMs?: number;
   ruaccentPython?: string;
@@ -117,6 +174,13 @@ export interface ResolvedTtsSettings {
   sileroVoice: string;
   sileroCacheDir: string;
   ssml: boolean;
+  memePreset?: MemePresetName;
+  /** Silero + output sample rate (48000 normal; 8000 meme). */
+  sampleRate: number;
+  /** Opus bitrate (32k normal; 12k meme). */
+  opusBitrate: string;
+  /** Extra meme overload gain in dB (18 meme; undefined normal). */
+  memeGainDb?: number;
   characterName?: string;
   characterKey?: string;
   rate: number;
@@ -141,6 +205,7 @@ export interface SynthesisResult {
   engine: "silero";
   voice: string;
   character?: string;
+  meme?: MemePresetName;
   stress: "ruaccent" | "off";
   knobs: string[];
 }
@@ -268,23 +333,133 @@ export function discoverLocalBinary(
   return undefined;
 }
 
+function splitGlitchUnits(text: string): string[] {
+  const tokens = splitSsmlTokens(text);
+  const units: string[] = [];
+  for (const token of tokens) {
+    if (token.kind === "markup") {
+      units.push(token.value);
+    } else {
+      for (const word of token.value.split(/\s+/).filter(Boolean)) units.push(word);
+    }
+  }
+  return units;
+}
+
+/** Split text into exactly 3 non-empty chunks for glitch: normal, low-slow, high-fast. */
+export function splitGlitchText(text: string): [string, string, string] {
+  const trimmed = text.trim();
+  if (!trimmed) return ["", "", ""];
+  const sentences = trimmed.split(/(?<=[.!?…])\s+/).map((x) => x.trim()).filter(Boolean);
+  if (sentences.length >= 3) {
+    return [sentences[0], sentences.slice(1, -1).join(" "), sentences[sentences.length - 1]];
+  }
+  const units = splitGlitchUnits(trimmed);
+  if (units.length >= 3) {
+    const cut1 = Math.max(1, Math.floor(units.length / 3));
+    const cut2 = Math.min(units.length - 1, Math.max(cut1 + 1, Math.floor((2 * units.length) / 3)));
+    const p1 = units.slice(0, cut1).join(" ").trim();
+    const p2 = units.slice(cut1, cut2).join(" ").trim();
+    const p3 = units.slice(cut2).join(" ").trim();
+    if (p1 && p2 && p3) return [p1, p2, p3];
+  }
+  const chars = Array.from(trimmed);
+  if (chars.length >= 3) {
+    const cut1 = Math.max(1, Math.floor(chars.length / 3));
+    const cut2 = Math.min(chars.length - 1, Math.max(cut1 + 1, Math.floor((2 * chars.length) / 3)));
+    const p1 = chars.slice(0, cut1).join("").trim();
+    const p2 = chars.slice(cut1, cut2).join("").trim();
+    const p3 = chars.slice(cut2).join("").trim();
+    if (p1 && p2 && p3) return [p1, p2, p3];
+  }
+  return [trimmed, trimmed, trimmed];
+}
+
+/** Wrap user text (or inner text of an existing <speak>) into the chosen meme SSML preset. */
+export function wrapMemeText(text: string, preset: MemePresetName): string {
+  const trimmed = text.trim();
+  const m = trimmed.match(/^<speak(?:\s[^>]*)?>([\s\S]*)<\/speak>$/i);
+  let inner = m ? m[1].trim() : trimmed;
+  if (preset === "glitch") {
+    const [a, b, c] = splitGlitchText(inner);
+    return (
+      `<speak>${a} <prosody pitch="x-low" rate="x-slow">${b}</prosody>` +
+      `<break time="400ms"/><prosody pitch="x-high" rate="x-fast">${c}</prosody></speak>`
+    );
+  }
+  if (preset === "demon") {
+    return `<speak><prosody pitch="x-low" rate="slow">${inner}</prosody></speak>`;
+  }
+  if (preset === "hysteria") {
+    return `<speak><prosody pitch="x-high" rate="x-fast">${inner}</prosody></speak>`;
+  }
+  return `<speak>${inner}</speak>`;
+}
+
+/** Resolve meme mode from input.meme > options.memeMode/memePreset > env TTS_MEME/TTS_MEME_PRESET > character alias. */
+export function resolveMemePreset(
+  input: Pick<TtsRequest, "meme"> | undefined,
+  options: Pick<TtsPluginOptions, "meme" | "memeMode" | "memePreset"> | undefined,
+  env: NodeJS.ProcessEnv,
+  characterRaw?: string,
+): MemePresetName | undefined {
+  const envMeme = typeof env.TTS_MEME === "string" ? env.TTS_MEME.trim() : "";
+  const envPreset = typeof env.TTS_MEME_PRESET === "string" ? env.TTS_MEME_PRESET.trim() : "";
+  const envOff = ["", "0", "false", "no", "off", "none"].includes(envMeme.toLowerCase());
+  const configuredName = firstStr(
+    options?.memePreset,
+    typeof options?.memeMode === "string" ? options.memeMode : undefined,
+    envPreset,
+    !envOff && !["1", "true", "yes", "on"].includes(envMeme.toLowerCase()) ? envMeme : undefined,
+  );
+  const configuredEnabled =
+    (typeof options?.memeMode === "boolean" && options.memeMode) ||
+    (typeof options?.memePreset === "boolean" && options.memePreset) ||
+    (envMeme !== "" && !envOff);
+
+  if (input?.meme !== undefined) {
+    if (input.meme === false) return undefined;
+    if (input.meme === true) return parseMemePreset(configuredName ?? "demon");
+    return parseMemePreset(input.meme);
+  }
+  if (options?.memeMode !== undefined) {
+    if (options.memeMode === false) return undefined;
+    if (options.memeMode === true) return parseMemePreset(configuredName ?? "demon");
+    return parseMemePreset(options.memeMode);
+  }
+  if (options?.memePreset !== undefined) {
+    if (options.memePreset === false) return undefined;
+    if (options.memePreset === true) return parseMemePreset(configuredName ?? "demon");
+    return parseMemePreset(options.memePreset);
+  }
+  if (configuredEnabled) {
+    return parseMemePreset(configuredName ?? "demon");
+  }
+  if (characterRaw) {
+    const alias = memePresetFromAlias(characterRaw);
+    if (alias) return alias;
+  }
+  return undefined;
+}
+
 export function resolveTtsSettings(
   input: TtsRequest,
   options: TtsPluginOptions,
   projectDir: string,
   env: NodeJS.ProcessEnv = process.env,
 ): ResolvedTtsSettings {
-  const text = String(input?.text ?? "").trim();
+  let text = String(input?.text ?? "").trim();
   if (!text) throw new Error("text is required");
   const toolsDir = firstStr(options.toolsDir, env.TTS_TOOLS_DIR) ?? ".tools";
   const ttsRoot = defaultTtsRoot(projectDir, toolsDir);
   const installed = loadInstalledPaths(projectDir, toolsDir);
 
   const characterRaw = firstStr(input.character, input.persona, options.character, env.TTS_CHARACTER);
+  const memePreset = resolveMemePreset(input, options, env, characterRaw);
   let characterName: string | undefined;
   let characterKey: string | undefined;
   let preset: TtsCharacterPreset = {};
-  if (characterRaw) {
+  if (characterRaw && !memePresetFromAlias(characterRaw)) {
     const norm = characterRaw.toLowerCase();
     const key = TTS_CHARACTER_ALIASES[norm] ?? (TTS_CHARACTER_PRESETS[norm] ? norm : undefined);
     if (!key) {
@@ -313,7 +488,7 @@ export function resolveTtsSettings(
   const volumeRaw = firstNum(input.volume, options.volume, env.TTS_VOLUME);
   const volume = volumeRaw === undefined ? undefined : validateRange("volume", volumeRaw, 0.1, 3);
   const ssmlFlag = input.ssml !== undefined ? Boolean(input.ssml) : options.ssml === true || env.TTS_SSML === "1";
-  const ssml = ssmlFlag || /^<speak[\s>]/i.test(text);
+  const ssml = Boolean(memePreset) || ssmlFlag || /^<speak[\s>]/i.test(text);
 
   const engineRaw = firstStr(input.engine, options.engine, env.TTS_ENGINE, installed.engine) ?? "auto";
   const engineOpt = engineRaw.toLowerCase().replace(/_/g, "-");
@@ -331,6 +506,8 @@ export function resolveTtsSettings(
     else if (["auto", ""].includes(v)) stressMode = "auto";
     else throw new Error('stress/ruaccent must be "auto", "on" or "off"');
   }
+  // Meme presets default to no ruaccent (author's '+' marks must survive); explicit stress:on still applies.
+  if (memePreset && stressMode === "auto") stressMode = "off";
 
   const outDirRaw = firstStr(options.outDir, env.TTS_OUT_DIR, installed.out_dir) ?? ".tools/tts/out";
   const outDir = resolveProjectPath(projectDir, outDirRaw);
@@ -424,6 +601,10 @@ export function resolveTtsSettings(
       candidates.push({ kind: "silero", bin: sileroPython });
     }
   }
+  if (memePreset) text = wrapMemeText(text, memePreset);
+  const sampleRate = memePreset ? MEME_SAMPLE_RATE : 48000;
+  const opusBitrate = memePreset ? MEME_OPUS_BITRATE : "32k";
+  const memeGainDb = memePreset ? MEME_GAIN_DB : undefined;
 
   return {
     text,
@@ -443,6 +624,10 @@ export function resolveTtsSettings(
     sileroVoice,
     sileroCacheDir,
     ssml,
+    memePreset,
+    sampleRate,
+    opusBitrate,
+    memeGainDb,
     characterName,
     characterKey,
     rate,
@@ -465,7 +650,7 @@ export function buildSileroArgs(settings: ResolvedTtsSettings, txtPath: string, 
     "-o",
     wavPath,
     "--sample-rate",
-    "48000",
+    String(settings.sampleRate),
     "--model",
     settings.sileroModel,
     "--cache-dir",
@@ -512,6 +697,11 @@ export function buildFfmpegFilters(
   }
   if (Math.abs(settings.resonance) > 1e-9) {
     filters.push(`equalizer=f=300:t=q:w=1.2:g=${settings.resonance}`);
+  }
+  if (settings.memeGainDb !== undefined) {
+    // Meme overload: boost into hard clipping (s16 conversion clips samples > 1.0).
+    filters.push(`volume=${settings.memeGainDb}dB`);
+    filters.push("aformat=sample_fmts=s16");
   }
   return filters.join(",");
 }
@@ -833,9 +1023,9 @@ export async function synthesizeSpeech(
           "-c:a",
           "libopus",
           "-b:a",
-          "32k",
+          settings.opusBitrate,
           "-ar",
-          "48000",
+          String(settings.sampleRate),
           "-ac",
           "1",
           oggPath,
@@ -876,6 +1066,7 @@ export async function synthesizeSpeech(
       knobs.push(`volume=${settings.volume}`);
     }
     knobs.push(`silero_model=${settings.sileroModel}`);
+    if (settings.memePreset) knobs.push(`meme=${settings.memePreset}`);
     if (settings.ssml) knobs.push("ssml");
     return {
       path: oggPath,
@@ -883,6 +1074,7 @@ export async function synthesizeSpeech(
       engine: synthesizedBy.kind,
       voice: usedVoice,
       character: settings.characterName,
+      ...(settings.memePreset ? { meme: settings.memePreset } : {}),
       stress,
       knobs,
     };

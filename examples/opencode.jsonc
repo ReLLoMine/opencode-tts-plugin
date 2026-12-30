@@ -16,6 +16,10 @@
         "sileroCacheDir": ".tools/tts/silero/cache",
         "ruaccentCache": ".tools/tts/ruaccent/cache",
         "timeoutMs": 120000
+        // Meme mode is separate from normal settings; enable per call with tts_synthesize({..., meme: "demon"})
+        // or globally (memePreset/memeMode, also env TTS_MEME/TTS_MEME_PRESET):
+        // "memePreset": "demon", // demon | hysteria | glitch | phone (+ Russian aliases)
+        // "memeMode": true,
         // "ffmpegBin": ".tools/tts/ffmpeg/ffmpeg-7.1-essentials_build/bin/ffmpeg.exe", // Windows example
         // "sileroVoice": "aidar"
       }
