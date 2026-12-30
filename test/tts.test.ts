@@ -20,6 +20,7 @@ import {
   resolveProjectPath,
   resolveTtsSettings,
   spawnCapture,
+  splitSsmlTokens,
   synthesizeSpeech,
 } from "../src/core.ts";
 
@@ -163,10 +164,10 @@ test("tts core: settings, volume, SSML, Silero args and ffmpeg filters", () => {
     assert.equal(resolveTtsSettings({ text: "x", stress: true }, {}, dir, {}).stressMode, "on");
     assert.throws(() => resolveTtsSettings({ text: "x", stress: "maybe" }, {}, dir, {}), /stress\/ruaccent must be/);
 
-    // SSML: stays on Silero, skips ruaccent, passes --ssml; no error for engine=silero
+    // SSML: stays on Silero, keeps stress setting for text nodes, passes --ssml; no error for engine=silero
     const ssml = resolveTtsSettings({ text: "x", ssml: true, engine: "auto", stress: "on" }, {}, dir, {});
     assert.equal(ssml.ssml, true);
-    assert.equal(ssml.stressMode, "off");
+    assert.equal(ssml.stressMode, "on");
     assert.equal(ssml.candidates.length, 1);
     assert.equal(ssml.candidates[0].kind, "silero");
     assert.ok(buildSileroArgs(ssml, "/t", "/w").includes("--ssml"));
@@ -279,6 +280,31 @@ test("tts core: recursive/windows local ffmpeg discovery", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("tts core: splitSsmlTokens keeps tags/attributes/comments/CDATA verbatim", () => {
+  const ssml =
+    '<?xml version="1.0"?><speak version="1.1" attr="a>b">Привет <break time="200ms"/>' +
+    '<prosody pitch="x-low">мир<!-- note --><![CDATA[x<y]]></prosody> елка</speak>';
+  const tokens = splitSsmlTokens(ssml);
+  assert.equal(tokens.map((t) => t.value).join(""), ssml);
+  assert.deepEqual(
+    tokens.filter((t) => t.kind === "markup").map((t) => t.value),
+    [
+      '<?xml version="1.0"?>',
+      '<speak version="1.1" attr="a>b">',
+      '<break time="200ms"/>',
+      '<prosody pitch="x-low">',
+      '<!-- note -->',
+      "<![CDATA[x<y]]>",
+      "</prosody>",
+      "</speak>",
+    ],
+  );
+  assert.deepEqual(
+    tokens.filter((t) => t.kind === "text").map((t) => t.value),
+    ["Привет ", "мир", " елка"],
+  );
 });
 
 test("spawnCapture: stdout/stderr/stdin, ENOENT, EPIPE, timeout and abort settle on close", async () => {
@@ -507,7 +533,7 @@ test("synthesizeSpeech: Silero volume, ffmpeg failure cleanup, and no fallback e
   }
 });
 
-test("synthesizeSpeech: SSML goes to Silero with --ssml, skips ruaccent and preserves '+'", async () => {
+test("synthesizeSpeech: SSML applies ruaccent to text nodes only (tags/break/nested intact), respects stress off", async () => {
   const dir = mkdtempSync(join(tmpdir(), "tts-ssml-"));
   try {
     const bin = join(dir, ".tools", "tts", "bin");
@@ -516,8 +542,14 @@ test("synthesizeSpeech: SSML goes to Silero with --ssml, skips ruaccent and pres
       "fake-ruaccent-python",
       `const fs = require("fs");
 let input = ""; process.stdin.on("data", d => input += d); process.stdin.on("end", () => {
-  if (process.env.FAKE_RU_LOG) fs.writeFileSync(process.env.FAKE_RU_LOG, input);
-  process.stdout.write("CORRUPTED");
+  if (process.env.FAKE_RU_LOG) fs.appendFileSync(process.env.FAKE_RU_LOG, JSON.stringify(input) + "\\n");
+  if (process.env.FAKE_RU_FAIL) { process.stderr.write("mock ruaccent failure"); process.exit(1); }
+  const out = input
+    .replace("Я запрещаю вам ср+ать.", "Я запрещ+аю вам ср+ать.")
+    .replace("Привет", "Прив+ет")
+    .replace("мир", "м+ир")
+    .replace("елка", "ёлка");
+  process.stdout.write(out);
 });`,
     );
     const fakeRuScript = join(bin, "ruaccent.py");
@@ -541,35 +573,91 @@ let input = ""; process.stdin.on("data", d => input += d); process.stdin.on("end
       ruaccentCache: join(dir, "ru-cache"),
       ffmpegBin: fakeFfmpeg,
     };
-    const ssmlText = '<speak><prosody pitch="x-low" rate="slow">Я запрещаю вам ср+ать.</prosody></speak>';
-    const res = await synthesizeSpeech({ text: ssmlText, stress: "on" }, opts, dir, {});
+    const ssmlText =
+      '<speak>Привет <break time="200ms"/> мир<break strength="strong"/>' +
+      '<prosody pitch="x-low" rate="slow"> Я запрещаю вам ср+ать.</prosody> елка</speak>';
+    const expected =
+      '<speak>Прив+ет <break time="200ms"/> м+ир<break strength="strong"/>' +
+      '<prosody pitch="x-low" rate="slow"> Я запрещ+аю вам ср+ать.</prosody> ёлка</speak>';
+
+    const res = await synthesizeSpeech({ text: ssmlText, stress: "auto" }, opts, dir, {});
     assert.equal(res.engine, "silero");
-    assert.equal(res.stress, "off");
+    assert.equal(res.stress, "ruaccent");
+    assert.ok(res.knobs.includes("stress=ruaccent"));
     assert.ok(res.knobs.includes("ssml"));
     assert.ok(res.knobs.includes("silero_model=v4_ru"));
-    assert.equal(existsSync(ruLog), false, "ruaccent must not run for SSML");
-    assert.equal(readFileSync(sileroTxt, "utf8"), ssmlText, "'+' and SSML must pass unchanged");
+    assert.equal(readFileSync(sileroTxt, "utf8"), expected);
     const args = JSON.parse(readFileSync(sileroArgsLog, "utf8")) as string[];
     assert.ok(args.includes("--ssml"));
-    assert.equal(args[args.indexOf("-p") + 1], "aidar");
+    const seen = readFileSync(ruLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(seen, ["Привет", "мир", "Я запрещаю вам ср+ать.", "елка"]);
+    assert.ok(expected.includes('<break time="200ms"/>'));
+    assert.ok(expected.includes('<break strength="strong"/>'));
+    assert.ok(expected.includes('<prosody pitch="x-low" rate="slow">'));
 
-    // explicit ssml=true with <speak>-free text also uses Silero --ssml and skips ruaccent
-    const res2 = await synthesizeSpeech(
-      { text: "Простой <emphasis>текст</emphasis>", ssml: true },
-      opts,
+    // stress off -> ruaccent is not called and SSML stays unchanged
+    rmSync(ruLog, { force: true });
+    const resOff = await synthesizeSpeech({ text: ssmlText, stress: "off" }, opts, dir, {});
+    assert.equal(resOff.stress, "off");
+    assert.equal(existsSync(ruLog), false, "ruaccent must not run when stress=off");
+    assert.equal(readFileSync(sileroTxt, "utf8"), ssmlText);
+    assert.ok(resOff.knobs.includes("ssml"));
+    assert.equal(resOff.knobs.includes("stress=ruaccent"), false);
+
+    // stress=on with unavailable ruaccent -> clear error
+    await assert.rejects(
+      () =>
+        synthesizeSpeech(
+          { text: ssmlText, stress: "on" },
+          { ...opts, ruaccentPython: "/nonexistent/ru", ruaccentScript: "/nonexistent/ru.py" },
+          dir,
+          {},
+        ),
+      /Stress analysis \(ruaccent\) is required but unavailable/,
+    );
+    // stress=auto with unavailable ruaccent -> unchanged SSML is still synthesized, stress off
+    const resNoRu = await synthesizeSpeech(
+      { text: ssmlText, stress: "auto" },
+      { ...opts, ruaccentPython: "/nonexistent/ru", ruaccentScript: "/nonexistent/ru.py" },
       dir,
       {},
     );
+    assert.equal(resNoRu.engine, "silero");
+    assert.equal(resNoRu.stress, "off");
+    assert.equal(readFileSync(sileroTxt, "utf8"), ssmlText);
+
+    // ruaccent failure: auto keeps original; on throws
+    process.env.FAKE_RU_FAIL = "1";
+    const resRuFail = await synthesizeSpeech({ text: ssmlText, stress: "auto" }, opts, dir, {});
+    assert.equal(resRuFail.stress, "off");
+    assert.equal(readFileSync(sileroTxt, "utf8"), ssmlText);
+    await assert.rejects(
+      () => synthesizeSpeech({ text: ssmlText, stress: "on" }, opts, dir, {}),
+      /ruaccent failed: mock ruaccent failure/,
+    );
+    delete process.env.FAKE_RU_FAIL;
+
+    // explicit ssml=true with <speak>-free text also accents text nodes and uses --ssml
+    const res2 = await synthesizeSpeech({ text: "Простой <emphasis>текст</emphasis>", ssml: true }, opts, dir, {});
     assert.equal(res2.engine, "silero");
     assert.ok(res2.knobs.includes("ssml"));
     assert.ok((JSON.parse(readFileSync(sileroArgsLog, "utf8")) as string[]).includes("--ssml"));
 
-    // explicit engine=silero + <speak> works (no error)
-    const res3 = await synthesizeSpeech({ text: "<speak>Привет</speak>", engine: "silero", stress: "off" }, opts, dir, {});
+    // explicit engine=silero + owner's <speak> works and accents the text node
+    const owner = '<speak><prosody pitch="x-low" rate="slow">Я запрещаю вам ср+ать.</prosody></speak>';
+    const res3 = await synthesizeSpeech({ text: owner, engine: "silero" }, opts, dir, {});
     assert.equal(res3.engine, "silero");
-    assert.ok(res3.knobs.includes("ssml"));
+    assert.ok(res3.knobs.includes("stress=ruaccent"));
+    assert.equal(
+      readFileSync(sileroTxt, "utf8"),
+      '<speak><prosody pitch="x-low" rate="slow">Я запрещ+аю вам ср+ать.</prosody></speak>',
+    );
   } finally {
     delete process.env.FAKE_RU_LOG;
+    delete process.env.FAKE_RU_FAIL;
     delete process.env.FAKE_SILERO_TXT;
     delete process.env.FAKE_SILERO_ARGS;
     rmSync(dir, { recursive: true, force: true });

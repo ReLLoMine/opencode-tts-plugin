@@ -28,7 +28,7 @@ export default Plugin.define({
           "character/persona preset (neutral|cheerful|happy|calm|serious|strict|storyteller|narrator + Russian aliases; " +
           "explicit options override preset), rate/speed 0.25-4, pitch semitones -24..24, formant preserved|shifted, resonance " +
           "dB -12..12, volume 0.1-3 (ffmpeg volume filter), ssml (native Silero SSML via apply_tts(ssml_text=...): " +
-          "<speak>, <prosody rate/pitch>, <break> etc.; auto-detected for <speak> prefix; ruaccent is skipped and '+' marks pass unchanged). " +
+          "<speak>, <prosody rate/pitch>, <break> etc.; auto-detected for <speak> prefix; ruaccent is applied to non-empty text nodes only (tags/attributes untouched) and '+' marks pass unchanged). " +
           "Configured by plugin options (outDir/toolsDir/sileroPython/sileroScript/sileroModel/sileroVoice/sileroCacheDir/" +
           "ruaccentPython/ruaccentScript/ruaccentCache/ffmpegBin/timeoutMs) or env TTS_* " +
           "(TTS_SILERO_*, TTS_RUACCENT_*, TTS_FFMPEG_BIN, TTS_STRESS, TTS_VOICE, TTS_SSML, ...). " +
@@ -60,7 +60,7 @@ export default Plugin.define({
             ssml: {
               type: "boolean",
               description:
-                "Interpret text as SSML via Silero apply_tts(ssml_text=...): <speak>, <prosody rate/pitch>, <break> etc. Auto-detected for <speak> prefix; ruaccent is skipped and '+' marks are passed unchanged",
+                "Interpret text as SSML via Silero apply_tts(ssml_text=...): <speak>, <prosody rate/pitch>, <break> etc. Auto-detected for <speak> prefix; ruaccent is applied to non-empty text nodes only (tags/attributes untouched; stress off leaves text unchanged; existing '+' marks pass through)",
             },
             stress: {
               type: "string",

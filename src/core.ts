@@ -59,7 +59,7 @@ export interface TtsRequest {
   formant?: string;
   resonance?: number;
   volume?: number;
-  /** Treat text as Silero SSML (prosody/break etc.); ruaccent is skipped. */
+  /** Treat text as Silero SSML (prosody/break etc.); ruaccent is applied to text nodes only. */
   ssml?: boolean;
   /** Run text through ruaccent before synthesis: auto (default if installed), on, off. */
   stress?: string | boolean;
@@ -331,8 +331,6 @@ export function resolveTtsSettings(
     else if (["auto", ""].includes(v)) stressMode = "auto";
     else throw new Error('stress/ruaccent must be "auto", "on" or "off"');
   }
-  // SSML markup must pass through untouched; ruaccent would corrupt tags and stress marks.
-  if (ssml) stressMode = "off";
 
   const outDirRaw = firstStr(options.outDir, env.TTS_OUT_DIR, installed.out_dir) ?? ".tools/tts/out";
   const outDir = resolveProjectPath(projectDir, outDirRaw);
@@ -518,6 +516,108 @@ export function buildFfmpegFilters(
   return filters.join(",");
 }
 
+export interface SsmlToken {
+  kind: "markup" | "text";
+  value: string;
+}
+
+function findSsmlTagEnd(s: string, start: number): number {
+  let quote: string | undefined;
+  for (let i = start + 1; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === quote) quote = undefined;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === ">") return i;
+  }
+  return -1;
+}
+
+/**
+ * Split SSML into markup tokens (tags, comments, CDATA, PI/DOCTYPE) and text nodes.
+ * Markup is returned verbatim so attributes/quotes/self-closing tags stay untouched.
+ */
+export function splitSsmlTokens(ssml: string): SsmlToken[] {
+  const tokens: SsmlToken[] = [];
+  const pushText = (value: string) => {
+    if (value) tokens.push({ kind: "text", value });
+  };
+  const n = ssml.length;
+  let textStart = 0;
+  let i = 0;
+  while (i < n) {
+    if (ssml[i] !== "<") {
+      i++;
+      continue;
+    }
+    const rest = ssml.slice(i);
+    let markupEnd = -1;
+    if (rest.startsWith("<!--")) {
+      const end = ssml.indexOf("-->", i + 4);
+      markupEnd = end < 0 ? n : end + 3;
+    } else if (rest.startsWith("<![CDATA[")) {
+      const end = ssml.indexOf("]]>", i + 9);
+      markupEnd = end < 0 ? n : end + 3;
+    } else if (rest.startsWith("<?") || rest.startsWith("<!")) {
+      const end = findSsmlTagEnd(ssml, i);
+      markupEnd = end < 0 ? n : end + 1;
+    } else if (/^<\/?[A-Za-z_:]/.test(rest)) {
+      const end = findSsmlTagEnd(ssml, i);
+      markupEnd = end < 0 ? n : end + 1;
+    } else {
+      // Stray '<' that does not start markup: keep scanning as text.
+      i++;
+      continue;
+    }
+    pushText(ssml.slice(textStart, i));
+    tokens.push({ kind: "markup", value: ssml.slice(i, markupEnd) });
+    i = markupEnd;
+    textStart = i;
+  }
+  pushText(ssml.slice(textStart));
+  return tokens;
+}
+
+/**
+ * Apply an accent function to non-empty text nodes of SSML, leaving tags and attributes untouched.
+ * Leading/trailing whitespace of each text node is preserved. Returns { text, changed }.
+ */
+export async function applySsmlTextNodeAccent(
+  ssml: string,
+  accent: (text: string) => Promise<string | undefined>,
+): Promise<{ text: string; changed: boolean }> {
+  const tokens = splitSsmlTokens(ssml);
+  const out: string[] = [];
+  let changed = false;
+  for (const token of tokens) {
+    if (token.kind === "markup" || !/[А-Яа-яЁё]/.test(token.value)) {
+      out.push(token.value);
+      continue;
+    }
+    const m = token.value.match(/^(\s*)([\s\S]*?)(\s*)$/);
+    const lead = m?.[1] ?? "";
+    const core = m?.[2] ?? token.value;
+    const trail = m?.[3] ?? "";
+    if (!core) {
+      out.push(token.value);
+      continue;
+    }
+    const accented = await accent(core);
+    if (accented !== undefined && accented.length > 0) {
+      out.push(lead + accented + trail);
+      changed = true;
+    } else {
+      out.push(token.value);
+    }
+  }
+  return { text: out.join(""), changed };
+}
+
 export function spawnCapture(
   bin: string,
   args: string[],
@@ -638,8 +738,11 @@ export async function synthesizeSpeech(
   try {
     throwIfAborted();
     // Optional ruaccent pass: '+' before stressed vowel and restored ё.
-    // SSML must pass through untouched (ruaccent would corrupt tags/marks).
-    if (!settings.ssml && settings.stressMode !== "off" && /[А-Яа-яЁё]/.test(originalText)) {
+    // For SSML only text nodes are accented; tags/attributes stay verbatim.
+    const hasCyrillicText = settings.ssml
+      ? splitSsmlTokens(originalText).some((t) => t.kind === "text" && /[А-Яа-яЁё]/.test(t.value))
+      : /[А-Яа-яЁё]/.test(originalText);
+    if (settings.stressMode !== "off" && hasCyrillicText) {
       const ruOk = existsSync(settings.ruaccentPython) && existsSync(settings.ruaccentScript);
       if (!ruOk) {
         if (settings.stressMode === "on") {
@@ -650,20 +753,34 @@ export async function synthesizeSpeech(
           );
         }
       } else {
-        const rr = await run(
-          settings.ruaccentPython,
-          [settings.ruaccentScript, "--cache", settings.ruaccentCache],
-          originalText,
-          settings.timeoutMs,
-          deps.signal,
-        );
-        if (rr.error?.code === "ABORT_ERR" || deps.signal?.aborted) throw abortError();
-        if (!rr.error && rr.code === 0 && rr.stdout.trim()) {
-          accentText = rr.stdout.trim();
-          accentUsed = true;
-        } else if (settings.stressMode === "on") {
-          const detail = rr.error?.message ?? (rr.stderr.trim() || `exit ${rr.code}`);
-          throw new Error(`ruaccent failed: ${detail}`);
+        const runRuaccent = async (chunk: string): Promise<string | undefined> => {
+          const rr = await run(
+            settings.ruaccentPython,
+            [settings.ruaccentScript, "--cache", settings.ruaccentCache],
+            chunk,
+            settings.timeoutMs,
+            deps.signal,
+          );
+          if (rr.error?.code === "ABORT_ERR" || deps.signal?.aborted) throw abortError();
+          if (!rr.error && rr.code === 0 && rr.stdout.trim()) return rr.stdout.trim();
+          if (settings.stressMode === "on") {
+            const detail = rr.error?.message ?? (rr.stderr.trim() || `exit ${rr.code}`);
+            throw new Error(`ruaccent failed: ${detail}`);
+          }
+          return undefined;
+        };
+        if (settings.ssml) {
+          const accented = await applySsmlTextNodeAccent(originalText, runRuaccent);
+          if (accented.changed) {
+            accentText = accented.text;
+            accentUsed = true;
+          }
+        } else {
+          const out = await runRuaccent(originalText);
+          if (out !== undefined) {
+            accentText = out;
+            accentUsed = true;
+          }
         }
       }
     }

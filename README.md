@@ -37,8 +37,8 @@ knobs: stress=ruaccent, silero_model=v4_ru
 bytes: 23037
 ```
 
-`stress` is `ruaccent` when ruaccent marks were applied to Silero input, or `off`
-(including SSML, where ruaccent is always skipped).
+`stress` is `ruaccent` when ruaccent marks were applied to Silero input (for SSML — to
+its text nodes), or `off`.
 
 ### Volume
 
@@ -51,13 +51,19 @@ Silero v4_ru supports SSML natively (`apply_tts(ssml_text=...)`: `<speak>`,
 `<prosody rate="slow" pitch="x-low">`, `<break time="200ms"/>` etc.). When `ssml: true`,
 or the text starts with `<speak`, the plugin:
 
-- skips ruaccent (it would corrupt SSML tags/marks);
-- sends the text unchanged to Silero with `--ssml` (which calls
-  `model.apply_tts(ssml_text=...)`);
-- does **not** touch `+` marks inside SSML — Silero understands them directly;
+- splits SSML into markup and text nodes; with `stress: auto/on`, ruaccent is applied
+  **only to non-empty text nodes** (the same `ruaccent_text.py` helper as in plain text
+  mode; leading/trailing whitespace of each node is preserved) — tags, attributes, `<break/>`,
+  comments/CDATA and nested elements stay byte-for-byte unchanged;
+- assembles the SSML back with `+` stress marks / restored `ё` in text nodes and sends it
+  to Silero with `--ssml` (`model.apply_tts(ssml_text=...)`); existing `+` marks in SSML
+  text are passed through to Silero (it understands them);
+- `stress: off` leaves SSML completely unchanged; if ruaccent is unavailable/fails,
+  `auto` keeps the original text node (synthesis still succeeds, `stress: off`) and `on`
+  returns a clear error — same as for plain text;
 - works with `engine: "auto"` and `engine: "silero"`.
 
-Example:
+Example (with `stress: auto` ruaccent accents the text node → `Я запрещ+аю вам ср+ать.`):
 
 ```jsonc
 { "text": "<speak><prosody pitch=\"x-low\" rate=\"slow\">Я запрещаю вам ср+ать.</prosody></speak>" }
@@ -74,7 +80,7 @@ Russian TTS often misplaces stress. With `stress: auto` (default) the text is pa
 - Silero TTS receives accented text directly (`Прив+ет! +Это пров+ерка...`) — Silero honors
   `+` before the stressed vowel (and restored `ё`).
 - `stress: on` requires ruaccent (clear error if unavailable); `stress: off` disables it.
-- SSML input always skips ruaccent (see above).
+- SSML input runs ruaccent on text nodes only (tags/attributes untouched, see above).
 - ruaccent lives in `.tools/tts/ruaccent/venv` with model `small` cached in
   `.tools/tts/ruaccent/cache` (~143 MB); the installer sets it up automatically.
 
@@ -183,7 +189,7 @@ All other paths default to `.tools/tts/...` (via `tts_paths.json`/auto-detection
 | `toolsDir` | `.tools` | project tools root; TTS files live in `<toolsDir>/tts` |
 | `engine` | `auto` | `auto` / `silero` (both use Silero v4_ru; no other engine) |
 | `voice` | `aidar` | Silero voice `aidar`/`baya`/`kseniya`/`eugene`/`random` (input `voice` > options `voice` > `sileroVoice` > `TTS_VOICE` > `TTS_SILERO_VOICE`) |
-| `stress` / `ruaccent` | `auto` | ruaccent stress/ё pass: `auto`, `on`, `off` (SSML always skips it) |
+| `stress` / `ruaccent` | `auto` | ruaccent stress/ё pass: `auto`, `on`, `off` (for SSML applied to text nodes only) |
 | `character` / `persona` | `neutral` | preset name/alias |
 | `rate`/`speed`, `pitch`, `formant`, `resonance`, `volume`, `ssml` | see tool | tool defaults |
 | `sileroPython` | `.tools/tts/silero/venv/bin/python` (`Scripts/python.exe` on Windows) | Silero venv interpreter |
@@ -221,11 +227,12 @@ Legacy aliases `TG_AGENT_SILERO_PYTHON`, `TG_AGENT_SILERO_VOICE`, `TG_AGENT_RUAC
 
 1. Resolve settings (tool args > plugin options > env > `.tools/tts/tts_paths.json` >
    defaults); validate ranges; the only engine is Silero v4_ru.
-2. Run text through `scripts/ruaccent_text.py` (if `stress` enabled and installed, and not
-   SSML): gets `+` stress marks and restored `ё`; output is clean UTF-8 on stdout (library
-   noise goes to stderr).
-3. Synthesis: Silero Python wrapper (`silero_tts.py`) receives accented text (or unchanged
-   SSML when `--ssml`) and writes WAV via `model.apply_tts(text=...)` /
+2. Run text through `scripts/ruaccent_text.py` when `stress` is enabled and installed:
+   gets `+` stress marks and restored `ё`; output is clean UTF-8 on stdout (library noise goes
+   to stderr). For SSML, tokens are split into markup vs text nodes and only non-empty text
+   nodes are passed through ruaccent, then tags/attributes are reassembled verbatim.
+3. Synthesis: Silero Python wrapper (`silero_tts.py`) receives accented text (or SSML with
+   accented text nodes when `--ssml`) and writes WAV via `model.apply_tts(text=...)` /
    `model.apply_tts(ssml_text=...)`. Missing Silero script/interpreter/model is a clear
    `Local TTS is unavailable (silero)` error.
 4. ffmpeg: pitch `rubberband=pitch=<2^(st/12)>:formant=preserved|shifted` (fallback
