@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import os
-import shlex
 import stat
 import subprocess
 import sys
@@ -40,11 +39,6 @@ def test_local_binary_discovery_and_install_ffmpeg() -> None:
         nested_ff.parent.mkdir(parents=True)
         nested_ff.write_bytes(b"exe")
         assert inst.find_local_binary(paths["ffmpeg"], ("ffmpeg.exe",)) == nested_ff
-        nested_es = paths["espeak"] / "espeak-ng-1.52" / "espeak-ng.exe"
-        nested_es.parent.mkdir(parents=True)
-        nested_es.write_bytes(b"exe")
-        assert inst.find_local_binary(paths["espeak"], ("espeak-ng.exe",)) == nested_es
-
         local_name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
         local_nested = paths["ffmpeg"] / "ffmpeg-7.1-essentials_build" / "bin" / local_name
         local_nested.parent.mkdir(parents=True, exist_ok=True)
@@ -134,28 +128,6 @@ def test_zip_slip_and_tar_safety() -> None:
         assert (out_tar / "ffmpeg").read_bytes() == b"BINARY"
 
 
-def test_write_espeak_wrapper_quoting() -> None:
-    with tempfile.TemporaryDirectory() as td:
-        base = Path(td) / "project with space"
-        paths = inst.tools_paths(types.SimpleNamespace(project=str(base), tools_dir=".tools"))
-        data = paths["espeak"] / "usr/share/espeak-ng-data"
-        data.mkdir(parents=True)
-        (paths["espeak"] / "usr/lib/x86_64-linux-gnu").mkdir(parents=True)
-        exe = paths["espeak"] / "usr/bin/espeak-ng"
-        exe.parent.mkdir(parents=True)
-        exe.write_text('#!/bin/sh\nprintf "%s" "$ESPEAK_DATA_PATH"\n', encoding="utf-8")
-        exe.chmod(0o755)
-        wrapper = inst.write_espeak_wrapper(paths)
-        text = wrapper.read_text(encoding="utf-8")
-        assert shlex.quote(str(data)) in text
-        assert shlex.quote(str(exe)) in text
-        assert f'export ESPEAK_DATA_PATH="{data}"' not in text
-        if os.name != "nt":
-            r = subprocess.run([str(wrapper)], capture_output=True, text=True, timeout=10)
-            assert r.returncode == 0, r.stderr
-            assert r.stdout == str(data)
-
-
 def test_install_silero_pip_order() -> None:
     calls: list[tuple[list[str], list[str]]] = []
     orig = (inst.pip_install, inst.run, inst.ensure_venv, inst.shutil)
@@ -204,6 +176,9 @@ def test_silero_pinned_model_and_cache() -> None:
     assert "torch.hub.set_dir(str(cache))" in src
     assert 'os.environ["TORCH_HOME"] = str(cache)' in src
     assert "PackageImporter" in src
+    assert "--ssml" in src
+    assert "ssml_text=text.strip()" in src
+    assert "apply_tts(text=text.strip()" in src
     with tempfile.TemporaryDirectory() as td:
         f = Path(td) / "m.pt"
         data = b"hello model"
@@ -245,7 +220,6 @@ def main() -> int:
     tests = [
         test_local_binary_discovery_and_install_ffmpeg,
         test_zip_slip_and_tar_safety,
-        test_write_espeak_wrapper_quoting,
         test_install_silero_pip_order,
         test_silero_pinned_model_and_cache,
         test_ruaccent_script_stdout_is_clean_utf8,

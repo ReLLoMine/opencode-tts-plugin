@@ -1,7 +1,7 @@
 {
   "name": "opencode-tts-plugin",
   "version": "0.2.0",
-  "description": "OpenCode Russian TTS plugin: Silero TTS v4_ru + ruaccent stress/ё, espeak-ng fallback, ogg/opus",
+  "description": "OpenCode Russian TTS plugin: Silero TTS v4_ru + ruaccent stress/ё + SSML, ogg/opus",
   "type": "module",
   "exports": {
     ".": "./src/index.ts"
@@ -32,7 +32,6 @@
     "text-to-speech",
     "silero",
     "ruaccent",
-    "espeak-ng",
     "ffmpeg",
     "opus",
     "ogg"

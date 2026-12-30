@@ -5,14 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import {
-  DEFAULT_ESPEAK_VOICE,
   DEFAULT_SILERO_MODEL,
   DEFAULT_SILERO_VOICE,
   DEFAULT_TIMEOUT_MS,
   PLUGIN_VERSION,
   TTS_CHARACTER_ALIASES,
   TTS_CHARACTER_PRESETS,
-  buildEspeakArgs,
   buildFfmpegFilters,
   buildSileroArgs,
   defaultTtsRoot,
@@ -70,15 +68,6 @@ const out = a[a.indexOf("-o") + 1];
 ${wavScriptBody()}
 writeWav(out);`;
 
-const FAKE_ESPEAK_BODY = `const fs = require("fs");
-const a = process.argv.slice(2);
-const txt = a[a.indexOf("-f") + 1];
-if (process.env.FAKE_ESPEAK_TXT) fs.writeFileSync(process.env.FAKE_ESPEAK_TXT, fs.readFileSync(txt, "utf8"));
-if (process.env.FAKE_ESPEAK_ARGS) fs.writeFileSync(process.env.FAKE_ESPEAK_ARGS, JSON.stringify(a));
-const out = a[a.indexOf("-w") + 1];
-${wavScriptBody()}
-writeWav(out);`;
-
 function findFfmpegWithOpus(): string | undefined {
   const candidates = [process.env.TTS_TEST_FFMPEG, "ffmpeg"].filter(Boolean) as string[];
   for (const c of candidates) {
@@ -118,18 +107,17 @@ test("tts core: character presets/aliases, constants and path helpers", () => {
   assert.equal(PLUGIN_VERSION, "0.2.0");
   assert.equal(DEFAULT_SILERO_MODEL, "v4_ru");
   assert.equal(DEFAULT_SILERO_VOICE, "aidar");
-  assert.equal(DEFAULT_ESPEAK_VOICE, "ru");
   assert.equal(DEFAULT_TIMEOUT_MS, 120_000);
 });
 
-test("tts core: settings, volume, SSML, espeak args and ffmpeg filters", () => {
+test("tts core: settings, volume, SSML, Silero args and ffmpeg filters", () => {
   const dir = mkdtempSync(join(tmpdir(), "tts-core-"));
   try {
     const auto = resolveTtsSettings({ text: "Привет" }, {}, dir, {});
     assert.equal(auto.engineOpt, "auto");
     assert.equal(auto.stressMode, "auto");
+    assert.equal(auto.candidates.length, 1);
     assert.equal(auto.candidates[0].kind, "silero");
-    assert.ok(auto.candidates.length >= 2 && auto.candidates.slice(1).every((c) => c.kind === "espeak"));
     assert.equal(auto.sileroVoice, "aidar");
     assert.equal(auto.sileroModel, "v4_ru");
     assert.equal(auto.timeoutMs, DEFAULT_TIMEOUT_MS);
@@ -156,16 +144,16 @@ test("tts core: settings, volume, SSML, espeak args and ffmpeg filters", () => {
     assert.equal(buildSileroArgs(s, "/t", "/w")[1], "-p");
     assert.equal(buildSileroArgs(s, "/t", "/w")[2], "baya");
     assert.equal(buildSileroArgs(s, "/t", "/w")[buildSileroArgs(s, "/t", "/w").indexOf("--cache-dir") + 1], s.sileroCacheDir);
-    const filters = buildFfmpegFilters(s, true, "silero");
+    assert.equal(buildSileroArgs(s, "/t", "/w").includes("--ssml"), false);
+    const filters = buildFfmpegFilters(s, true);
     assert.match(filters, /rubberband=pitch=1\.122462:formant=preserved/);
     assert.match(filters, /volume=1\.5/);
     assert.match(filters, /atempo=1\.500000/);
     assert.match(filters, /equalizer=f=300:t=q:w=1\.2:g=2/);
-    assert.match(buildFfmpegFilters(s, false, "silero"), /asetrate=.*atempo=/);
-    // volume=1 adds no filter; espeak uses -a instead of ffmpeg volume
+    assert.match(buildFfmpegFilters(s, false), /asetrate=.*atempo=/);
+    // volume=1 adds no filter
     const noVol = resolveTtsSettings({ text: "x" }, {}, dir, {});
-    assert.doesNotMatch(buildFfmpegFilters(noVol, true, "silero"), /volume=/);
-    assert.doesNotMatch(buildFfmpegFilters(s, true, "espeak"), /volume=/);
+    assert.doesNotMatch(buildFfmpegFilters(noVol, true), /volume=/);
     assert.throws(() => resolveTtsSettings({ text: "x", volume: 3.5 }, {}, dir, {}), /volume must be/);
 
     // stress modes
@@ -175,60 +163,28 @@ test("tts core: settings, volume, SSML, espeak args and ffmpeg filters", () => {
     assert.equal(resolveTtsSettings({ text: "x", stress: true }, {}, dir, {}).stressMode, "on");
     assert.throws(() => resolveTtsSettings({ text: "x", stress: "maybe" }, {}, dir, {}), /stress\/ruaccent must be/);
 
-    // espeak engine: voice/intonation args, amplitude up to 300, ssml
-    const es = resolveTtsSettings(
-      { text: "x", engine: "espeak", voice: "ru+f3", rate: 1.2, espeak_pitch: 70, espeak_range: 60, ssml: true, volume: 0.8 },
-      {},
-      dir,
-      {},
-    );
-    assert.ok(es.candidates.length >= 1 && es.candidates.every((c) => c.kind === "espeak"));
-    assert.equal(es.espeakVoice, "ru+f3");
-    const eArgs = buildEspeakArgs(es, "/tmp/x.txt", "/tmp/x.wav");
-    assert.equal(eArgs[eArgs.indexOf("-v") + 1], "ru+f3");
-    assert.equal(eArgs[eArgs.indexOf("-s") + 1], "210");
-    assert.equal(eArgs[eArgs.indexOf("-p") + 1], "70");
-    assert.equal(eArgs[eArgs.indexOf("-P") + 1], "60");
-    assert.equal(eArgs[eArgs.indexOf("-a") + 1], "80");
-    assert.ok(eArgs.includes("-m"));
-    const esLoud = resolveTtsSettings({ text: "x", engine: "espeak", volume: 3 }, {}, dir, {});
-    assert.equal(buildEspeakArgs(esLoud, "/t", "/w")[buildEspeakArgs(esLoud, "/t", "/w").indexOf("-a") + 1], "300");
-    const esQuiet = resolveTtsSettings({ text: "x", engine: "espeak", volume: 0.1 }, {}, dir, {});
-    assert.equal(buildEspeakArgs(esQuiet, "/t", "/w")[buildEspeakArgs(esQuiet, "/t", "/w").indexOf("-a") + 1], "10");
-
-    // engine=espeak uses options.voice / options.espeakVoice / env properly
-    assert.equal(resolveTtsSettings({ text: "x", engine: "espeak" }, { voice: "ru+f2" }, dir, {}).espeakVoice, "ru+f2");
-    assert.equal(
-      resolveTtsSettings({ text: "x", engine: "espeak" }, { voice: "ru+f2", espeakVoice: "ru+f4" }, dir, {}).espeakVoice,
-      "ru+f4",
-    );
-    assert.equal(
-      resolveTtsSettings({ text: "x", engine: "espeak" }, {}, dir, { TTS_ESPEAK_VOICE: "ru+f5" }).espeakVoice,
-      "ru+f5",
-    );
-
-    // SSML: skips silero and ruaccent, requires espeak
+    // SSML: stays on Silero, skips ruaccent, passes --ssml; no error for engine=silero
     const ssml = resolveTtsSettings({ text: "x", ssml: true, engine: "auto", stress: "on" }, {}, dir, {});
     assert.equal(ssml.ssml, true);
     assert.equal(ssml.stressMode, "off");
-    assert.ok(ssml.candidates.length >= 1 && ssml.candidates.every((c) => c.kind === "espeak"));
+    assert.equal(ssml.candidates.length, 1);
+    assert.equal(ssml.candidates[0].kind, "silero");
+    assert.ok(buildSileroArgs(ssml, "/t", "/w").includes("--ssml"));
     const ssmlPrefix = resolveTtsSettings({ text: "<speak>Привет</speak>", engine: "auto" }, {}, dir, {});
     assert.equal(ssmlPrefix.ssml, true);
-    assert.ok(ssmlPrefix.candidates.every((c) => c.kind === "espeak"));
-    assert.throws(
-      () => resolveTtsSettings({ text: "x", ssml: true, engine: "silero" }, {}, dir, {}),
-      /SSML is not supported by Silero/,
-    );
-    assert.throws(
-      () => resolveTtsSettings({ text: "<speak>x</speak>", engine: "silero" }, {}, dir, {}),
-      /SSML is not supported by Silero/,
-    );
+    assert.equal(ssmlPrefix.candidates[0].kind, "silero");
+    assert.ok(buildSileroArgs(ssmlPrefix, "/t", "/w").includes("--ssml"));
+    const ssmlExplicit = resolveTtsSettings({ text: "<speak>Привет</speak>", engine: "silero" }, {}, dir, {});
+    assert.equal(ssmlExplicit.ssml, true);
+    assert.equal(ssmlExplicit.candidates[0].kind, "silero");
+    assert.equal(resolveTtsSettings({ text: "x", ssml: false, engine: "silero" }, {}, dir, {}).ssml, false);
 
     // validation
     assert.throws(() => resolveTtsSettings({ text: "  " }, {}, dir, {}), /text is required/);
     assert.throws(() => resolveTtsSettings({ text: "x", character: "nope" }, {}, dir, {}), /Unknown voice character/);
     assert.throws(() => resolveTtsSettings({ text: "x", formant: "bad" }, {}, dir, {}), /formant must be/);
-    assert.throws(() => resolveTtsSettings({ text: "x", engine: "piper" }, {}, dir, {}), /engine must be/);
+    assert.throws(() => resolveTtsSettings({ text: "x", engine: "piper" }, {}, dir, {}), /engine must be "auto" or "silero"/);
+    assert.throws(() => resolveTtsSettings({ text: "x", engine: "espeak" }, {}, dir, {}), /engine must be "auto" or "silero"/);
     assert.throws(() => resolveTtsSettings({ text: "x", pitch: 100 }, {}, dir, {}), /pitch must be/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -289,18 +245,14 @@ test("tts core: precedence input > options > env > installed", () => {
   }
 });
 
-test("tts core: recursive/windows local binary discovery", () => {
+test("tts core: recursive/windows local ffmpeg discovery", () => {
   const dir = mkdtempSync(join(tmpdir(), "tts-paths-"));
   try {
     const ttsRoot = join(dir, ".tools", "tts");
     const winFfmpeg = join(ttsRoot, "ffmpeg", "ffmpeg-7.1-essentials_build", "bin", "ffmpeg.exe");
     mkdirSync(join(winFfmpeg, ".."), { recursive: true });
     writeFileSync(winFfmpeg, "exe");
-    const winEspeak = join(ttsRoot, "espeak", "espeak-ng-1.52", "espeak-ng.exe");
-    mkdirSync(join(winEspeak, ".."), { recursive: true });
-    writeFileSync(winEspeak, "exe");
     assert.equal(discoverLocalBinary(ttsRoot, "ffmpeg", true), winFfmpeg);
-    assert.equal(discoverLocalBinary(ttsRoot, "espeak", true), winEspeak);
     assert.equal(discoverLocalBinary(ttsRoot, "ffmpeg", false), undefined);
     assert.equal(findFileRecursive(join(ttsRoot, "ffmpeg"), ["ffmpeg.exe"]), winFfmpeg);
 
@@ -324,11 +276,6 @@ test("tts core: recursive/windows local binary discovery", () => {
     }
     const s = resolveTtsSettings({ text: "x" }, {}, dir, {});
     assert.equal(s.ffmpegBin, nested);
-    const espeakName = process.platform === "win32" ? "espeak-ng.exe" : "espeak-ng";
-    const nestedEspeak = join(ttsRoot, "espeak", "usr", "bin", espeakName);
-    mkdirSync(join(nestedEspeak, ".."), { recursive: true });
-    writeFileSync(nestedEspeak, "bin");
-    assert.equal(resolveTtsSettings({ text: "x" }, {}, dir, {}).espeakBins[0], nestedEspeak);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -484,66 +431,16 @@ let input = ""; process.stdin.on("data", d => input += d); process.stdin.on("end
   }
 });
 
-test("synthesizeSpeech: espeak fallback, options.voice, stress reporting, volume and cleanup", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "tts-fallback-"));
+test("synthesizeSpeech: Silero volume, ffmpeg failure cleanup, and no fallback error when Silero unavailable", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tts-silero-only-"));
   try {
     const bin = join(dir, ".tools", "tts", "bin");
-    const fakeRuaccent = makeFakeBin(
-      bin,
-      "fake-ruaccent-python",
-      `process.stdin.resume();
-process.stdin.on("end", () => process.stdout.write("Прив+ет! +Это +ёлка."));`,
-    );
-    const fakeRuScript = join(bin, "ruaccent.py");
-    writeFileSync(fakeRuScript, "# fake\n");
-    const fakeEspeak = makeFakeBin(bin, "fake-espeak", FAKE_ESPEAK_BODY);
-    const fakeFfmpeg = makeFakeBin(bin, "fake-ffmpeg", FAKE_FFMPEG_BODY);
-    const espeakTxt = join(dir, "espeak.txt");
-    const espeakArgs = join(dir, "espeak_args.json");
-    process.env.FAKE_ESPEAK_TXT = espeakTxt;
-    process.env.FAKE_ESPEAK_ARGS = espeakArgs;
-    const res = await synthesizeSpeech(
-      { text: "Привет! Это ёлка.", engine: "espeak", stress: "on" },
-      {
-        outDir: ".tools/tts/out",
-        espeakBin: fakeEspeak,
-        voice: "ru+f2",
-        ruaccentPython: fakeRuaccent,
-        ruaccentScript: fakeRuScript,
-        ruaccentCache: join(dir, "ru-cache"),
-        ffmpegBin: fakeFfmpeg,
-      },
-      dir,
-      {},
-    );
-    assert.equal(res.engine, "espeak");
-    assert.equal(res.voice, "ru+f2");
-    assert.equal(res.stress, "ruaccent_yo");
-    assert.ok(res.knobs.includes("ruaccent_yo=true"));
-    assert.equal(readFileSync(espeakTxt, "utf8"), "Привет! Это ёлка.");
-    const args = JSON.parse(readFileSync(espeakArgs, "utf8")) as string[];
-    assert.equal(args[args.indexOf("-v") + 1], "ru+f2");
-
-    // auto fallback: silero missing -> espeak succeeds
-    const resAuto = await synthesizeSpeech(
-      { text: "Проверка", stress: "off" },
-      {
-        outDir: ".tools/tts/out",
-        sileroScript: join(dir, "missing-silero.py"),
-        espeakBin: fakeEspeak,
-        ffmpegBin: fakeFfmpeg,
-      },
-      dir,
-      {},
-    );
-    assert.equal(resAuto.engine, "espeak");
-    assert.equal(resAuto.stress, "off");
-    assert.equal(readdirSync(join(dir, ".tools", "tts", "out")).filter((f) => f.endsWith(".txt") || f.endsWith(".wav")).length, 0);
-
-    // silero volume reaches ffmpeg -af volume=... and cleans up temp files
     const fakeSilero = makeFakeBin(bin, "fake-silero", FAKE_SILERO_BODY);
     const dummySileroScript = join(bin, "silero_tts.py");
     writeFileSync(dummySileroScript, "# fake\n");
+    const fakeFfmpeg = makeFakeBin(bin, "fake-ffmpeg", FAKE_FFMPEG_BODY);
+
+    // silero volume reaches ffmpeg -af volume=... and cleans up temp files
     const ffLog = join(dir, "ffmpeg_args.json");
     process.env.FAKE_FFMPEG_LOG = ffLog;
     const outDir = join(dir, "out-vol");
@@ -578,16 +475,39 @@ process.stdin.on("end", () => process.stdout.write("Прив+ет! +Это +ёл
       /ffmpeg failed to convert/,
     );
     assert.deepEqual(readdirSync(failDir), []);
+    delete process.env.FAKE_FFMPEG_FAIL;
+
+    // no espeak fallback: missing Silero script / binary => clear error
+    const noDir = join(dir, "out-missing");
+    await assert.rejects(
+      () =>
+        synthesizeSpeech(
+          { text: "Проверка", engine: "auto", stress: "off" },
+          { outDir: noDir, sileroScript: join(dir, "missing-silero.py"), ffmpegBin: fakeFfmpeg },
+          dir,
+          {},
+        ),
+      /Local TTS is unavailable \(silero\): silero: script not found/,
+    );
+    await assert.rejects(
+      () =>
+        synthesizeSpeech(
+          { text: "Проверка", engine: "auto", stress: "off" },
+          { outDir: noDir, sileroPython: join(dir, "missing-python"), sileroScript: dummySileroScript, ffmpegBin: fakeFfmpeg },
+          dir,
+          {},
+        ),
+      /Local TTS is unavailable \(silero\): .*missing-python: not found/,
+    );
+    assert.deepEqual(existsSync(noDir) ? readdirSync(noDir) : [], []);
   } finally {
-    delete process.env.FAKE_ESPEAK_TXT;
-    delete process.env.FAKE_ESPEAK_ARGS;
     delete process.env.FAKE_FFMPEG_LOG;
     delete process.env.FAKE_FFMPEG_FAIL;
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("synthesizeSpeech: SSML skips ruaccent/Silero and requires espeak", async () => {
+test("synthesizeSpeech: SSML goes to Silero with --ssml, skips ruaccent and preserves '+'", async () => {
   const dir = mkdtempSync(join(tmpdir(), "tts-ssml-"));
   try {
     const bin = join(dir, ".tools", "tts", "bin");
@@ -602,70 +522,56 @@ let input = ""; process.stdin.on("data", d => input += d); process.stdin.on("end
     );
     const fakeRuScript = join(bin, "ruaccent.py");
     writeFileSync(fakeRuScript, "# fake\n");
-    const fakeEspeak = makeFakeBin(bin, "fake-espeak", FAKE_ESPEAK_BODY);
     const fakeFfmpeg = makeFakeBin(bin, "fake-ffmpeg", FAKE_FFMPEG_BODY);
     const fakeSilero = makeFakeBin(bin, "fake-silero", FAKE_SILERO_BODY);
+    const dummySileroScript = join(bin, "silero_tts.py");
+    writeFileSync(dummySileroScript, "# fake\n");
     const ruLog = join(dir, "ru.log");
-    const espeakTxt = join(dir, "espeak.txt");
-    const espeakArgs = join(dir, "espeak_args.json");
+    const sileroTxt = join(dir, "silero.txt");
+    const sileroArgsLog = join(dir, "silero_args.json");
     process.env.FAKE_RU_LOG = ruLog;
-    process.env.FAKE_ESPEAK_TXT = espeakTxt;
-    process.env.FAKE_ESPEAK_ARGS = espeakArgs;
-    const ssmlText = '<speak>Привет <break time="200ms"/> мир</speak>';
-    const res = await synthesizeSpeech(
-      { text: ssmlText, stress: "on" },
-      {
-        outDir: ".tools/tts/out",
-        sileroPython: fakeSilero,
-        sileroScript: join(dir, "missing-silero.py"),
-        espeakBin: fakeEspeak,
-        ruaccentPython: fakeRuaccent,
-        ruaccentScript: fakeRuScript,
-        ffmpegBin: fakeFfmpeg,
-      },
-      dir,
-      {},
-    );
-    assert.equal(res.engine, "espeak");
+    process.env.FAKE_SILERO_TXT = sileroTxt;
+    process.env.FAKE_SILERO_ARGS = sileroArgsLog;
+    const opts = {
+      outDir: ".tools/tts/out",
+      sileroPython: fakeSilero,
+      sileroScript: dummySileroScript,
+      ruaccentPython: fakeRuaccent,
+      ruaccentScript: fakeRuScript,
+      ruaccentCache: join(dir, "ru-cache"),
+      ffmpegBin: fakeFfmpeg,
+    };
+    const ssmlText = '<speak><prosody pitch="x-low" rate="slow">Я запрещаю вам ср+ать.</prosody></speak>';
+    const res = await synthesizeSpeech({ text: ssmlText, stress: "on" }, opts, dir, {});
+    assert.equal(res.engine, "silero");
     assert.equal(res.stress, "off");
     assert.ok(res.knobs.includes("ssml"));
+    assert.ok(res.knobs.includes("silero_model=v4_ru"));
     assert.equal(existsSync(ruLog), false, "ruaccent must not run for SSML");
-    assert.equal(readFileSync(espeakTxt, "utf8"), ssmlText);
-    const args = JSON.parse(readFileSync(espeakArgs, "utf8")) as string[];
-    assert.ok(args.includes("-m"));
+    assert.equal(readFileSync(sileroTxt, "utf8"), ssmlText, "'+' and SSML must pass unchanged");
+    const args = JSON.parse(readFileSync(sileroArgsLog, "utf8")) as string[];
+    assert.ok(args.includes("--ssml"));
+    assert.equal(args[args.indexOf("-p") + 1], "aidar");
 
-    // explicit ssml=true with <speak>-free text also skips silero/ruaccent
+    // explicit ssml=true with <speak>-free text also uses Silero --ssml and skips ruaccent
     const res2 = await synthesizeSpeech(
       { text: "Простой <emphasis>текст</emphasis>", ssml: true },
-      {
-        outDir: ".tools/tts/out",
-        sileroPython: fakeSilero,
-        sileroScript: join(dir, "missing-silero.py"),
-        espeakBin: fakeEspeak,
-        ruaccentPython: fakeRuaccent,
-        ruaccentScript: fakeRuScript,
-        ffmpegBin: fakeFfmpeg,
-      },
+      opts,
       dir,
       {},
     );
-    assert.equal(res2.engine, "espeak");
+    assert.equal(res2.engine, "silero");
     assert.ok(res2.knobs.includes("ssml"));
+    assert.ok((JSON.parse(readFileSync(sileroArgsLog, "utf8")) as string[]).includes("--ssml"));
 
-    await assert.rejects(
-      () =>
-        synthesizeSpeech(
-          { text: "<speak>Привет</speak>", engine: "silero" },
-          { outDir: ".tools/tts/out", sileroPython: fakeSilero, ffmpegBin: fakeFfmpeg },
-          dir,
-          {},
-        ),
-      /SSML is not supported by Silero/,
-    );
+    // explicit engine=silero + <speak> works (no error)
+    const res3 = await synthesizeSpeech({ text: "<speak>Привет</speak>", engine: "silero", stress: "off" }, opts, dir, {});
+    assert.equal(res3.engine, "silero");
+    assert.ok(res3.knobs.includes("ssml"));
   } finally {
     delete process.env.FAKE_RU_LOG;
-    delete process.env.FAKE_ESPEAK_TXT;
-    delete process.env.FAKE_ESPEAK_ARGS;
+    delete process.env.FAKE_SILERO_TXT;
+    delete process.env.FAKE_SILERO_ARGS;
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -677,24 +583,27 @@ test("synthesizeSpeech: abort and timeout propagate cleanly and cleanup temp fil
     const hangingRu = makeFakeBin(bin, "hanging-ruaccent", "setInterval(() => {}, 1000);");
     const fakeRuScript = join(bin, "ruaccent.py");
     writeFileSync(fakeRuScript, "# fake\n");
-    const fakeEspeak = makeFakeBin(bin, "fake-espeak", FAKE_ESPEAK_BODY);
+    const fakeSilero = makeFakeBin(bin, "fake-silero", FAKE_SILERO_BODY);
+    const dummySileroScript = join(bin, "silero_tts.py");
+    writeFileSync(dummySileroScript, "# fake\n");
     const fakeFfmpeg = makeFakeBin(bin, "fake-ffmpeg", FAKE_FFMPEG_BODY);
     const outDir = join(dir, "out");
+    const opts = {
+      outDir,
+      sileroPython: fakeSilero,
+      sileroScript: dummySileroScript,
+      ruaccentPython: hangingRu,
+      ruaccentScript: fakeRuScript,
+      ffmpegBin: fakeFfmpeg,
+    };
 
     const ac = new AbortController();
     setTimeout(() => ac.abort(), 150);
     await assert.rejects(
       () =>
         synthesizeSpeech(
-          { text: "Привет", engine: "espeak", stress: "on", ssml: false },
-          {
-            outDir,
-            espeakBin: fakeEspeak,
-            ruaccentPython: hangingRu,
-            ruaccentScript: fakeRuScript,
-            ffmpegBin: fakeFfmpeg,
-            timeoutMs: 5000,
-          },
+          { text: "Привет", engine: "silero", stress: "on", ssml: false },
+          { ...opts, timeoutMs: 5000 },
           dir,
           {},
           { signal: ac.signal },
@@ -707,15 +616,8 @@ test("synthesizeSpeech: abort and timeout propagate cleanly and cleanup temp fil
     await assert.rejects(
       () =>
         synthesizeSpeech(
-          { text: "Привет", engine: "espeak", stress: "on" },
-          {
-            outDir,
-            espeakBin: fakeEspeak,
-            ruaccentPython: hangingRu,
-            ruaccentScript: fakeRuScript,
-            ffmpegBin: fakeFfmpeg,
-            timeoutMs: 1000,
-          },
+          { text: "Привет", engine: "silero", stress: "on" },
+          { ...opts, timeoutMs: 1000 },
           dir,
           {},
         ),
@@ -740,7 +642,6 @@ test("installed paths json is loaded and used as defaults; installer --help work
         silero_cache: "/opt/silero-cache",
         ruaccent_python: "/opt/ruaccent-python",
         ruaccent_cache: "/opt/ruaccent-cache",
-        espeak_bin: "/opt/espeak",
         ffmpeg_bin: "/opt/ffmpeg",
         out_dir: "/opt/out",
       }),
@@ -769,7 +670,7 @@ test("installed paths json is loaded and used as defaults; installer --help work
   }
 });
 
-test("installer/python scripts: path discovery, zip-slip/tar checks, wrapper quoting, pip order, pinned silero, ruaccent stdout", (t) => {
+test("installer/python scripts: path discovery, zip-slip/tar checks, pip order, pinned silero, ruaccent stdout", (t) => {
   const py = pythonCmd();
   if (!py) {
     t.skip("python3 not found");
@@ -792,4 +693,9 @@ test("version and Node engine requirements are synced across repo", () => {
   assert.match(readme, /Node\.js ≥ 22\.7/);
   assert.match(readme, /TTS_SILERO_VOICE/);
   assert.doesNotMatch(readme, /Node\.js ≥ 20\/24/);
+  assert.doesNotMatch(readme, /espeak/i);
+  const example = readFileSync(join(REPO_ROOT, "examples", "opencode.jsonc"), "utf8");
+  assert.doesNotMatch(example, /espeak/i);
+  const pkgDesc = String(pkg.description ?? "");
+  assert.doesNotMatch(pkgDesc, /espeak/i);
 });

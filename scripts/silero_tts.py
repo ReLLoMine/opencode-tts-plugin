@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Silero TTS v4_ru wrapper (CPU, local cache): text -> wav.
+"""Silero TTS v4_ru wrapper (CPU, local cache): text or SSML -> wav.
 
 Requires a venv with torch (CPU), numpy, omegaconf; model cache under --cache-dir.
 Supports Silero '+' stress marks directly (produced by ruaccent_text.py).
+With --ssml passes text via model.apply_tts(ssml_text=...) (Silero v4 supports SSML:
+<speak>, <prosody rate/pitch>, <break> etc.); '+' marks are passed unchanged.
 
 Security: the model is downloaded from a pinned URL and verified against a pinned
 SHA-256 before loading (torch.package), so no unpinned remote Python code is executed.
@@ -79,6 +81,7 @@ def main() -> int:
     ap.add_argument('-R', '--sample-rate', type=int, default=48000)
     ap.add_argument('--model', default='v4_ru')
     ap.add_argument('--cache-dir', default=None)
+    ap.add_argument('--ssml', action='store_true', help='Pass text as SSML via apply_tts(ssml_text=...)')
     args = ap.parse_args()
     text = args.text
     if args.input_file:
@@ -103,13 +106,17 @@ def main() -> int:
     torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
     model = torch.package.PackageImporter(str(model_path)).load_pickle("tts_models", "model")
     model.to(torch.device('cpu'))
-    audio = model.apply_tts(text=text.strip(), speaker=args.voice, sample_rate=args.sample_rate)
+    if args.ssml:
+        audio = model.apply_tts(ssml_text=text.strip(), speaker=args.voice, sample_rate=args.sample_rate)
+    else:
+        audio = model.apply_tts(text=text.strip(), speaker=args.voice, sample_rate=args.sample_rate)
     arr = (audio.clamp(-1, 1).cpu().numpy() * 32767.0).astype('<i2')
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
     with wave.open(str(out), 'wb') as w:
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(args.sample_rate); w.writeframes(arr.tobytes())
-    print(f'OK: {out} voice={args.voice} sr={args.sample_rate} bytes={out.stat().st_size}')
+    mode = 'ssml' if args.ssml else 'text'
+    print(f'OK: {out} voice={args.voice} sr={args.sample_rate} mode={mode} bytes={out.stat().st_size}')
     return 0
 
 if __name__ == '__main__':

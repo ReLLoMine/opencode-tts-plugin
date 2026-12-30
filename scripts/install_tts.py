@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""Cross-platform TTS installer for opencode-tts-plugin (Silero TTS primary, espeak-ng fallback).
+"""Cross-platform TTS installer for opencode-tts-plugin (Silero TTS v4_ru).
 
 Installs without root into <project>/.tools/tts:
   - Silero TTS v4_ru venv (torch CPU + numpy + omegaconf) and model cache;
   - ruaccent venv + small stress/ё model cache (~143 MB);
-  - espeak-ng fallback (local extraction on Linux / MSI extract on Windows / PATH);
   - ffmpeg with libopus (existing or local static build fallback);
   - verifies Silero + ruaccent -> WAV -> ogg/opus and writes tts_paths.json.
 
 Usage:
   python3 scripts/install_tts.py [--project DIR] [--tools-dir .tools]
-      [--skip-silero] [--skip-ruaccent] [--skip-espeak] [--skip-ffmpeg]
+      [--skip-silero] [--skip-ruaccent] [--skip-ffmpeg]
       [--verify-only] [--no-verify] [--force]
 """
 from __future__ import annotations
@@ -19,7 +18,6 @@ import argparse
 import json
 import os
 import platform
-import shlex
 import shutil
 import subprocess
 import sys
@@ -32,10 +30,8 @@ import zipfile
 from pathlib import Path
 
 VERSION = "0.2.0"
-ESPEAK_MSI = "https://github.com/espeak-ng/espeak-ng/releases/download/1.52.0/espeak-ng.msi"
 FFMPEG_WIN_ZIP = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
 FFMPEG_LINUX_TAR = "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz"
-ESPEAK_DEBS = ["espeak-ng", "libespeak-ng1", "libpcaudio0", "libsonic0", "espeak-ng-data"]
 TORCH_CPU_INDEX = "https://download.pytorch.org/whl/cpu"
 
 
@@ -171,9 +167,6 @@ def tools_paths(args: argparse.Namespace) -> dict[str, Path]:
         "ruaccent_venv": tts / "ruaccent" / "venv",
         "ruaccent_python": tts / "ruaccent" / "venv" / ("Scripts/python.exe" if win else "bin/python"),
         "ruaccent_cache": tts / "ruaccent" / "cache",
-        "bin": tts / "bin",
-        "espeak": tts / "espeak",
-        "espeak_wrapper": tts / "bin" / ("espeak-ng.exe" if win else "espeak-ng"),
         "ffmpeg": tts / "ffmpeg",
     }
 
@@ -239,88 +232,6 @@ def install_ruaccent(paths: dict[str, Path], force: bool) -> Path:
     return py
 
 
-def write_espeak_wrapper(paths: dict[str, Path]) -> Path:
-    root = paths["espeak"]
-    wrapper = paths["bin"] / "espeak-ng"
-    wrapper.parent.mkdir(parents=True, exist_ok=True)
-    data = root / "usr/share/espeak-ng-data"
-    if not data.exists():
-        data = root / "usr/lib/x86_64-linux-gnu/espeak-ng-data"
-    libdir = root / "usr/lib/x86_64-linux-gnu"
-    exe = root / "usr/bin/espeak-ng"
-    wrapper.write_text(
-        f"#!/bin/sh\nexport ESPEAK_DATA_PATH={shlex.quote(str(data))}\n"
-        f'export LD_LIBRARY_PATH={shlex.quote(str(libdir))}"${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"\n'
-        f'exec {shlex.quote(str(exe))} "$@"\n',
-        encoding="utf-8",
-    )
-    wrapper.chmod(0o755)
-    return wrapper
-
-
-def install_espeak_linux(paths: dict[str, Path]) -> Path:
-    existing = shutil.which("espeak-ng") or shutil.which("espeak")
-    if existing and check_cmd([existing, "--version"]):
-        log(f"espeak-ng already in PATH: {existing}")
-        return Path(existing)
-    wrapper: Path = paths["espeak_wrapper"]
-    if wrapper.exists() and check_cmd([str(wrapper), "--version"]):
-        log(f"espeak-ng local wrapper ready: {wrapper}")
-        return wrapper
-    root: Path = paths["espeak"]
-    if root.exists() and (root / "usr/bin/espeak-ng").exists():
-        w = write_espeak_wrapper(paths)
-        if check_cmd([str(w), "--version"]):
-            log(f"espeak-ng local ready: {w}")
-            return w
-    apt = shutil.which("apt-get")
-    dpkg = shutil.which("dpkg-deb")
-    if apt and dpkg:
-        log("espeak-ng fallback: downloading Debian packages (no root) and extracting locally")
-        with tempfile.TemporaryDirectory(prefix="espeak-debs-") as td:
-            td_path = Path(td)
-            r = run([apt, "download", *ESPEAK_DEBS], cwd=td_path, timeout=300)
-            if r.returncode != 0:
-                raise RuntimeError(f"apt-get download failed: {r.stderr[-500:]}")
-            root.mkdir(parents=True, exist_ok=True)
-            for deb in sorted(td_path.glob("*.deb")):
-                x = run([dpkg, "-x", str(deb), str(root)], timeout=120)
-                if x.returncode != 0:
-                    raise RuntimeError(f"dpkg-deb extract failed for {deb.name}: {x.stderr[-300:]}")
-        w = write_espeak_wrapper(paths)
-        if not check_cmd([str(w), "--version"]):
-            raise RuntimeError("extracted espeak-ng --version failed")
-        log(f"espeak-ng ready: {w}")
-        return w
-    raise RuntimeError("espeak-ng not found; install manually or pass options.espeakBin / TTS_ESPEAK_BIN")
-
-
-def install_espeak_windows(paths: dict[str, Path]) -> Path:
-    for name in ("espeak-ng.exe", "espeak-ng"):
-        exe = shutil.which(name)
-        if exe and check_cmd([exe, "--version"]):
-            log(f"espeak-ng already in PATH: {exe}")
-            return Path(exe)
-    root: Path = paths["espeak"]
-    local = find_local_binary(root, ("espeak-ng.exe",))
-    if local and check_cmd([str(local), "--version"]):
-        log(f"espeak-ng local ready: {local}")
-        return local
-    log("espeak-ng fallback: downloading Windows MSI and extracting administratively")
-    root.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="espeak-msi-") as td:
-        msi = Path(td) / "espeak-ng.msi"
-        download(ESPEAK_MSI, msi, min_size=1_000_000)
-        r = run(["msiexec", "/a", str(msi), "/qn", f"TARGETDIR={root}"], timeout=300)
-        if r.returncode != 0:
-            raise RuntimeError(f"msiexec administrative extract failed (code {r.returncode})")
-    extracted = find_local_binary(root, ("espeak-ng.exe",))
-    if not extracted or not check_cmd([str(extracted), "--version"]):
-        raise RuntimeError("espeak-ng.exe not found/working after MSI extraction")
-    log(f"espeak-ng ready: {extracted}")
-    return extracted
-
-
 def has_ffmpeg_opus(ffmpeg: str) -> bool:
     try:
         r = run([ffmpeg, "-hide_banner", "-encoders"], timeout=30)
@@ -382,12 +293,6 @@ def verify(
     silero_script = Path(__file__).resolve().parent / "silero_tts.py"
     ru_py = paths["ruaccent_python"] if paths["ruaccent_python"].exists() else None
     ru_script = Path(__file__).resolve().parent / "ruaccent_text.py"
-    espeak = paths["espeak_wrapper"] if paths["espeak_wrapper"].exists() else None
-    if not espeak:
-        espeak = find_local_binary(paths["espeak"], ("espeak-ng.exe", "espeak-ng"))
-    if not espeak:
-        espeak_path = shutil.which("espeak-ng") or shutil.which("espeak")
-        espeak = Path(espeak_path) if espeak_path else None
     ffmpeg_path = shutil.which("ffmpeg")
     local_ff = find_local_binary(paths["ffmpeg"], ("ffmpeg.exe", "ffmpeg"))
     ffmpeg = Path(ffmpeg_path) if ffmpeg_path else local_ff
@@ -415,10 +320,6 @@ def verify(
             if good:
                 log(f"ruaccent sample: {r.stdout.strip()}")
             ok = ok and good
-    if "espeak" in modes:
-        good = bool(espeak and check_cmd([str(espeak), "--version"]))
-        log(f"espeak-ng: {espeak} -> {good}")
-        ok = ok and good
     if "ffmpeg" in modes:
         good = bool(ffmpeg and has_ffmpeg_opus(str(ffmpeg)))
         log(f"ffmpeg (libopus): {ffmpeg} -> {good}")
@@ -451,7 +352,6 @@ def main() -> int:
     ap.add_argument("--tools-dir", default=".tools", help="Tools directory inside project (default: .tools)")
     ap.add_argument("--skip-silero", action="store_true", help="Do not install/update Silero TTS venv")
     ap.add_argument("--skip-ruaccent", action="store_true", help="Do not install/update ruaccent stress analyzer")
-    ap.add_argument("--skip-espeak", action="store_true", help="Do not install espeak-ng fallback")
     ap.add_argument("--skip-ffmpeg", action="store_true", help="Do not install ffmpeg")
     ap.add_argument("--verify-only", action="store_true", help="Only verify existing installation")
     ap.add_argument("--no-verify", action="store_true", help="Skip verification")
@@ -460,8 +360,8 @@ def main() -> int:
 
     paths = tools_paths(args)
     paths["tts"].mkdir(parents=True, exist_ok=True)
-    modes = {"silero", "ruaccent", "espeak", "ffmpeg"} - {
-        m for m, flag in (("silero", args.skip_silero), ("ruaccent", args.skip_ruaccent), ("espeak", args.skip_espeak), ("ffmpeg", args.skip_ffmpeg)) if flag
+    modes = {"silero", "ruaccent", "ffmpeg"} - {
+        m for m, flag in (("silero", args.skip_silero), ("ruaccent", args.skip_ruaccent), ("ffmpeg", args.skip_ffmpeg)) if flag
     }
     silero_python: Path | None = None
     try:
@@ -470,20 +370,9 @@ def main() -> int:
                 silero_python = install_silero(paths, args.force)
             if "ruaccent" in modes:
                 install_ruaccent(paths, args.force)
-            if "espeak" in modes:
-                if sys.platform == "win32":
-                    install_espeak_windows(paths)
-                else:
-                    install_espeak_linux(paths)
             if "ffmpeg" in modes:
                 install_ffmpeg(paths, args.force)
 
-        espeak_path = paths["espeak_wrapper"] if paths["espeak_wrapper"].exists() else None
-        if not espeak_path:
-            espeak_path = find_local_binary(paths["espeak"], ("espeak-ng.exe", "espeak-ng"))
-        if not espeak_path:
-            cand = shutil.which("espeak-ng") or shutil.which("espeak")
-            espeak_path = Path(cand) if cand else None
         ffmpeg_path = shutil.which("ffmpeg")
         local_ff = find_local_binary(paths["ffmpeg"], ("ffmpeg.exe", "ffmpeg"))
         if not ffmpeg_path and local_ff:
@@ -497,7 +386,6 @@ def main() -> int:
             "silero_cache": str(paths["silero_cache"]),
             "ruaccent_python": str(paths["ruaccent_python"]) if paths["ruaccent_python"].exists() else None,
             "ruaccent_cache": str(paths["ruaccent_cache"]),
-            "espeak_bin": str(espeak_path) if espeak_path else None,
             "ffmpeg_bin": ffmpeg_path,
             "out_dir": str(paths["out"]),
         }

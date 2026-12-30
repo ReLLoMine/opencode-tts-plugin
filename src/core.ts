@@ -7,7 +7,6 @@ import { fileURLToPath } from "node:url";
 export const PLUGIN_VERSION = "0.2.0";
 export const DEFAULT_SILERO_MODEL = "v4_ru";
 export const DEFAULT_SILERO_VOICE = "aidar";
-export const DEFAULT_ESPEAK_VOICE = "ru";
 export const DEFAULT_TIMEOUT_MS = 120_000;
 
 export type TtsFormantMode = "preserved" | "shifted";
@@ -48,9 +47,9 @@ export const TTS_CHARACTER_ALIASES: Record<string, string> = {
 
 export interface TtsRequest {
   text?: string;
-  /** auto (default: silero then espeak fallback) | silero | espeak-ng | espeak */
+  /** auto (default: Silero) | silero */
   engine?: string;
-  /** Silero voice aidar/baya/kseniya/eugene/random, or espeak voice ru/ru+f3. */
+  /** Silero voice aidar/baya/kseniya/eugene/random. */
   voice?: string;
   character?: string;
   persona?: string;
@@ -60,10 +59,7 @@ export interface TtsRequest {
   formant?: string;
   resonance?: number;
   volume?: number;
-  espeak_pitch?: number;
-  espeakPitch?: number;
-  espeak_range?: number;
-  espeakRange?: number;
+  /** Treat text as Silero SSML (prosody/break etc.); ruaccent is skipped. */
   ssml?: boolean;
   /** Run text through ruaccent before synthesis: auto (default if installed), on, off. */
   stress?: string | boolean;
@@ -74,8 +70,6 @@ export interface TtsRequest {
 export interface TtsPluginOptions extends TtsRequest {
   outDir?: string;
   toolsDir?: string;
-  espeakBin?: string;
-  espeakVoice?: string;
   ffmpegBin?: string;
   timeoutMs?: number;
   ruaccentPython?: string;
@@ -90,7 +84,6 @@ export interface TtsPluginOptions extends TtsRequest {
 
 export interface InstalledPaths {
   engine?: string;
-  espeak_bin?: string;
   ffmpeg_bin?: string;
   out_dir?: string;
   ruaccent_python?: string;
@@ -102,7 +95,7 @@ export interface InstalledPaths {
 }
 
 export interface TtsCandidate {
-  kind: "silero" | "espeak";
+  kind: "silero";
   bin: string;
 }
 
@@ -111,7 +104,6 @@ export interface ResolvedTtsSettings {
   projectDir: string;
   ttsRoot: string;
   outDir: string;
-  espeakBins: string[];
   ffmpegBin: string;
   timeoutMs: number;
   engineOpt: string;
@@ -124,10 +116,6 @@ export interface ResolvedTtsSettings {
   sileroModel: string;
   sileroVoice: string;
   sileroCacheDir: string;
-  espeakVoice: string;
-  espeakSpeed: number;
-  espeakPitch?: number;
-  espeakRange?: number;
   ssml: boolean;
   characterName?: string;
   characterKey?: string;
@@ -150,10 +138,10 @@ export interface SpawnResult {
 export interface SynthesisResult {
   path: string;
   bytes: number;
-  engine: "silero" | "espeak";
+  engine: "silero";
   voice: string;
   character?: string;
-  stress: "ruaccent" | "ruaccent_yo" | "off";
+  stress: "ruaccent" | "off";
   knobs: string[];
 }
 
@@ -226,7 +214,7 @@ function existingFirst(list: Array<string | undefined>): string | undefined {
 
 /**
  * Breadth-first recursive lookup of a file name inside root. Skips symlinks (no loops),
- * sorted for deterministic results, bounded depth. Used to find local ffmpeg/espeak builds
+ * sorted for deterministic results, bounded depth. Used to find local ffmpeg builds
  * extracted into nested archive directories (e.g. Windows gyan zip ffmpeg-<ver>/bin/ffmpeg.exe).
  */
 export function findFileRecursive(
@@ -259,24 +247,20 @@ export function findFileRecursive(
   return undefined;
 }
 
-/** Locate a locally installed ffmpeg/espeak binary under <project>/.tools/tts. */
+/** Locate a locally installed ffmpeg binary under <project>/.tools/tts. */
 export function discoverLocalBinary(
   ttsRoot: string,
-  kind: "ffmpeg" | "espeak",
+  kind: "ffmpeg",
   win: boolean = process.platform === "win32",
 ): string | undefined {
   const direct =
     kind === "ffmpeg"
       ? [win ? join(ttsRoot, "ffmpeg", "bin", "ffmpeg.exe") : join(ttsRoot, "ffmpeg", "ffmpeg")]
-      : [
-          win ? join(ttsRoot, "bin", "espeak-ng.exe") : join(ttsRoot, "bin", "espeak-ng"),
-          win ? join(ttsRoot, "espeak", "espeak-ng.exe") : join(ttsRoot, "espeak", "usr", "bin", "espeak-ng"),
-          join(ttsRoot, "espeak", "espeak-ng.exe"),
-        ];
+      : [];
   const directHit = existingFirst(direct);
   if (directHit) return directHit;
-  const roots = kind === "ffmpeg" ? [join(ttsRoot, "ffmpeg")] : [join(ttsRoot, "bin"), join(ttsRoot, "espeak")];
-  const names = kind === "ffmpeg" ? [win ? "ffmpeg.exe" : "ffmpeg"] : [win ? "espeak-ng.exe" : "espeak-ng"];
+  const roots = kind === "ffmpeg" ? [join(ttsRoot, "ffmpeg")] : [];
+  const names = kind === "ffmpeg" ? [win ? "ffmpeg.exe" : "ffmpeg"] : [];
   for (const r of roots) {
     const hit = findFileRecursive(r, names);
     if (hit) return hit;
@@ -328,36 +312,13 @@ export function resolveTtsSettings(
   const resonance = validateRange("resonance", pickNum(input.resonance, options.resonance, preset.resonance) ?? 0, -12, 12);
   const volumeRaw = firstNum(input.volume, options.volume, env.TTS_VOLUME);
   const volume = volumeRaw === undefined ? undefined : validateRange("volume", volumeRaw, 0.1, 3);
-  const espeakPitchRaw = firstNum(
-    input.espeak_pitch,
-    input.espeakPitch,
-    options.espeak_pitch,
-    options.espeakPitch,
-    env.TTS_ESPEAK_PITCH,
-  );
-  const espeakPitch =
-    espeakPitchRaw === undefined ? undefined : Math.round(validateRange("espeak_pitch", espeakPitchRaw, 0, 99));
-  const espeakRangeRaw = firstNum(
-    input.espeak_range,
-    input.espeakRange,
-    options.espeak_range,
-    options.espeakRange,
-    env.TTS_ESPEAK_RANGE,
-  );
-  const espeakRange =
-    espeakRangeRaw === undefined ? undefined : Math.round(validateRange("espeak_range", espeakRangeRaw, 0, 99));
   const ssmlFlag = input.ssml !== undefined ? Boolean(input.ssml) : options.ssml === true || env.TTS_SSML === "1";
   const ssml = ssmlFlag || /^<speak[\s>]/i.test(text);
 
   const engineRaw = firstStr(input.engine, options.engine, env.TTS_ENGINE, installed.engine) ?? "auto";
-  const engineOpt = engineRaw.toLowerCase().replace(/_/g, "-").replace(/^espeakng$/, "espeak-ng");
-  if (!["auto", "silero", "espeak-ng", "espeak"].includes(engineOpt)) {
-    throw new Error('engine must be "auto", "silero", "espeak-ng" or "espeak"');
-  }
-  if (ssml && engineOpt === "silero") {
-    throw new Error(
-      "SSML is not supported by Silero: use engine espeak-ng/espeak (or auto), or disable ssml for Silero synthesis",
-    );
+  const engineOpt = engineRaw.toLowerCase().replace(/_/g, "-");
+  if (!["auto", "silero"].includes(engineOpt)) {
+    throw new Error('engine must be "auto" or "silero"');
   }
   const rawStress =
     input.stress ?? input.ruaccent ?? options.stress ?? options.ruaccent ?? env.TTS_STRESS ?? env.TTS_RUACCENT ?? "auto";
@@ -376,7 +337,6 @@ export function resolveTtsSettings(
   const outDirRaw = firstStr(options.outDir, env.TTS_OUT_DIR, installed.out_dir) ?? ".tools/tts/out";
   const outDir = resolveProjectPath(projectDir, outDirRaw);
   const win = process.platform === "win32";
-  const espeakExplicit = engineOpt === "espeak" || engineOpt === "espeak-ng";
 
   const localSileroPython = existingFirst([
     win ? join(ttsRoot, "silero", "venv", "Scripts", "python.exe") : join(ttsRoot, "silero", "venv", "bin", "python"),
@@ -404,10 +364,10 @@ export function resolveTtsSettings(
   const sileroModel = firstStr(options.sileroModel, env.TTS_SILERO_MODEL, installed.silero_model, DEFAULT_SILERO_MODEL)!;
   const sileroVoice =
     firstStr(
-      espeakExplicit ? undefined : input.voice,
-      espeakExplicit ? undefined : options.voice,
+      input.voice,
+      options.voice,
       options.sileroVoice,
-      espeakExplicit ? undefined : env.TTS_VOICE,
+      env.TTS_VOICE,
       env.TTS_SILERO_VOICE,
       env.TG_AGENT_SILERO_VOICE,
     ) ?? DEFAULT_SILERO_VOICE;
@@ -446,27 +406,6 @@ export function resolveTtsSettings(
   );
   const ruaccentCache = resolveProjectPath(projectDir, ruaccentCacheRaw ?? join(ttsRoot, "ruaccent", "cache"));
 
-  const localEspeak = discoverLocalBinary(ttsRoot, "espeak", win);
-  const espeakConfiguredRaw = firstStr(
-    options.espeakBin,
-    env.TTS_ESPEAK_BIN,
-    env.TG_AGENT_ESPEAK_BIN,
-    installed.espeak_bin,
-    localEspeak,
-  );
-  const espeakConfigured = resolveBin(projectDir, espeakConfiguredRaw);
-  const espeakCommands = win ? ["espeak-ng.exe", "espeak-ng"] : ["espeak-ng", "espeak"];
-  const espeakBins: string[] = [];
-  if (espeakConfigured) espeakBins.push(espeakConfigured);
-  for (const c of espeakCommands) if (!espeakBins.includes(c)) espeakBins.push(c);
-  const espeakVoice = firstStr(
-    espeakExplicit ? input.voice : undefined,
-    options.espeakVoice,
-    espeakExplicit ? options.voice : undefined,
-    env.TTS_ESPEAK_VOICE,
-    espeakExplicit ? env.TTS_VOICE : undefined,
-  ) ?? DEFAULT_ESPEAK_VOICE;
-
   const localFfmpeg = discoverLocalBinary(ttsRoot, "ffmpeg", win);
   const ffmpegBin =
     resolveBin(
@@ -480,29 +419,19 @@ export function resolveTtsSettings(
     Number.isFinite(timeoutRaw) && timeoutRaw > 0 ? Math.max(1000, timeoutRaw) : DEFAULT_TIMEOUT_MS;
   const candidates: TtsCandidate[] = [];
   const configErrors: string[] = [];
-  if (!ssml && (engineOpt === "auto" || engineOpt === "silero")) {
+  if (engineOpt === "auto" || engineOpt === "silero") {
     if (!existsSync(sileroScript)) {
       configErrors.push(`silero: script not found: ${sileroScript}`);
     } else {
       candidates.push({ kind: "silero", bin: sileroPython });
     }
   }
-  if (engineOpt === "auto" || engineOpt === "espeak-ng" || engineOpt === "espeak") {
-    const list = espeakBins;
-    for (const bin of list) {
-      if (bin && !candidates.some((c) => c.kind === "espeak" && c.bin === bin)) {
-        candidates.push({ kind: "espeak", bin });
-      }
-    }
-  }
-  const espeakSpeed = Math.round(Math.min(450, Math.max(80, 175 * rate)));
 
   return {
     text,
     projectDir,
     ttsRoot,
     outDir,
-    espeakBins,
     ffmpegBin,
     timeoutMs,
     engineOpt,
@@ -515,10 +444,6 @@ export function resolveTtsSettings(
     sileroModel,
     sileroVoice,
     sileroCacheDir,
-    espeakVoice,
-    espeakSpeed,
-    espeakPitch,
-    espeakRange,
     ssml,
     characterName,
     characterKey,
@@ -530,18 +455,6 @@ export function resolveTtsSettings(
     candidates,
     configErrors,
   };
-}
-
-export function buildEspeakArgs(settings: ResolvedTtsSettings, txtPath: string, wavPath: string): string[] {
-  const args = ["-v", settings.espeakVoice, "-f", txtPath, "-w", wavPath, "-s", String(settings.espeakSpeed)];
-  if (settings.espeakPitch !== undefined) args.push("-p", String(settings.espeakPitch));
-  if (settings.espeakRange !== undefined) args.push("-P", String(settings.espeakRange));
-  if (settings.volume !== undefined) {
-    // espeak amplitude is 0-200 natively; map volume 0.1-3 to 10-300 and clamp at 300.
-    args.push("-a", String(Math.round(Math.min(300, Math.max(0, settings.volume * 100)))));
-  }
-  if (settings.ssml) args.push("-m");
-  return args;
 }
 
 export function buildSileroArgs(settings: ResolvedTtsSettings, txtPath: string, wavPath: string): string[] {
@@ -560,13 +473,13 @@ export function buildSileroArgs(settings: ResolvedTtsSettings, txtPath: string, 
     "--cache-dir",
     settings.sileroCacheDir,
   ];
+  if (settings.ssml) args.push("--ssml");
   return args;
 }
 
 export function buildFfmpegFilters(
   settings: ResolvedTtsSettings,
   useRubberband: boolean,
-  engine?: string,
 ): string {
   const filters: string[] = [];
   if (Math.abs(settings.pitch) > 1e-9) {
@@ -579,10 +492,10 @@ export function buildFfmpegFilters(
       );
     }
   }
-  if (engine === "silero" && settings.volume !== undefined && Math.abs(settings.volume - 1) > 1e-9) {
+  if (settings.volume !== undefined && Math.abs(settings.volume - 1) > 1e-9) {
     filters.push(`volume=${Number(settings.volume.toFixed(4))}`);
   }
-  if (engine === "silero" && Math.abs(settings.rate - 1) > 1e-9) {
+  if (Math.abs(settings.rate - 1) > 1e-9) {
     const atempoChain = (rate: number): string[] => {
       const out: string[] = [];
       let left = rate;
@@ -755,11 +668,6 @@ export async function synthesizeSpeech(
       }
     }
 
-    const candidateTextFor = (cand: TtsCandidate): string => {
-      if (cand.kind === "silero") return accentUsed ? accentText : originalText;
-      return accentUsed ? accentText.replace(/\+/g, "") : originalText;
-    };
-
     const synthErrors = [...settings.configErrors];
     let synthesizedBy: TtsCandidate | undefined;
     for (const cand of settings.candidates) {
@@ -769,12 +677,9 @@ export async function synthesizeSpeech(
       } catch {
         // ignore
       }
-      const candText = candidateTextFor(cand);
+      const candText = accentUsed ? accentText : originalText;
       writeFileSync(txtPath, candText, "utf8");
-      const args =
-        cand.kind === "silero"
-          ? buildSileroArgs(settings, txtPath, wavPath)
-          : buildEspeakArgs(settings, txtPath, wavPath);
+      const args = buildSileroArgs(settings, txtPath, wavPath);
       const r = await run(cand.bin, args, undefined, settings.timeoutMs, deps.signal);
       if (r.error?.code === "ABORT_ERR" || deps.signal?.aborted) throw abortError();
       const enoent = r.error && (r.error as any).code === "ENOENT";
@@ -791,9 +696,9 @@ export async function synthesizeSpeech(
     }
     if (!synthesizedBy) {
       throw new Error(
-        `Local TTS is unavailable (silero/espeak-ng/espeak): ${synthErrors.join("; ") || "binary not found"}. ` +
-          "Run scripts/install_tts.py or set options (sileroPython/sileroScript/espeakBin/ruaccentPython) " +
-          "or env TTS_SILERO_* / TTS_ESPEAK_BIN / TTS_RUACCENT_PYTHON.",
+        `Local TTS is unavailable (silero): ${synthErrors.join("; ") || "binary not found"}. ` +
+          "Run scripts/install_tts.py or set options (sileroPython/sileroScript/ruaccentPython) " +
+          "or env TTS_SILERO_* / TTS_RUACCENT_PYTHON.",
       );
     }
 
@@ -822,11 +727,11 @@ export async function synthesizeSpeech(
         settings.timeoutMs,
         deps.signal,
       );
-    let chain = buildFfmpegFilters(settings, true, synthesizedBy.kind);
+    let chain = buildFfmpegFilters(settings, true);
     let ff = await runFfmpeg(chain);
     if (ff.error?.code === "ABORT_ERR" || deps.signal?.aborted) throw abortError();
     if ((ff.error || ff.code !== 0) && chain.includes("rubberband=")) {
-      chain = buildFfmpegFilters(settings, false, synthesizedBy.kind);
+      chain = buildFfmpegFilters(settings, false);
       ff = await runFfmpeg(chain);
       if (ff.error?.code === "ABORT_ERR" || deps.signal?.aborted) throw abortError();
     }
@@ -840,16 +745,11 @@ export async function synthesizeSpeech(
       throw new Error(`TTS: ffmpeg failed to convert voice to ogg/opus: ${detail}`);
     }
 
-    const stressApplied = accentUsed && synthesizedBy.kind === "silero";
-    const stress: SynthesisResult["stress"] = accentUsed
-      ? synthesizedBy.kind === "silero"
-        ? "ruaccent"
-        : "ruaccent_yo"
-      : "off";
-    const usedVoice = synthesizedBy.kind === "silero" ? settings.sileroVoice : settings.espeakVoice;
+    const stressApplied = accentUsed;
+    const stress: SynthesisResult["stress"] = accentUsed ? "ruaccent" : "off";
+    const usedVoice = settings.sileroVoice;
     const knobs: string[] = [];
     if (stressApplied) knobs.push("stress=ruaccent");
-    if (accentUsed && synthesizedBy.kind === "espeak") knobs.push("ruaccent_yo=true");
     if (settings.characterName) knobs.push(`character=${settings.characterName}`);
     if (settings.rate !== 1) knobs.push(`rate=${settings.rate}`);
     if (settings.pitch !== 0) knobs.push(`pitch=${settings.pitch}st`);
@@ -858,14 +758,8 @@ export async function synthesizeSpeech(
     if (settings.volume !== undefined && Math.abs(settings.volume - 1) > 1e-9) {
       knobs.push(`volume=${settings.volume}`);
     }
-    if (synthesizedBy.kind === "silero") {
-      knobs.push(`silero_model=${settings.sileroModel}`);
-    } else {
-      knobs.push(`espeak_speed=${settings.espeakSpeed}`);
-      if (settings.espeakPitch !== undefined) knobs.push(`espeak_pitch=${settings.espeakPitch}`);
-      if (settings.espeakRange !== undefined) knobs.push(`espeak_range=${settings.espeakRange}`);
-      if (settings.ssml) knobs.push("ssml");
-    }
+    knobs.push(`silero_model=${settings.sileroModel}`);
+    if (settings.ssml) knobs.push("ssml");
     return {
       path: oggPath,
       bytes: statSync(oggPath).size,
